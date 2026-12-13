@@ -61,11 +61,11 @@ def wrap(draw, text, size, width):
 def card_art(card):
     if not card: return None
     raw=card.get('raw') or {}
-    for key in ('card_image_url','card_art_url','image_url','card_image','image','player_image_url','face_image_url'):
+    for key in ('card_image_stored_url','card_image_url','card_art_url','image_url','card_image','image','player_image_url','face_image_url'):
         url=raw.get(key)
         if not isinstance(url,str): continue
         parsed=urlparse(url)
-        if parsed.scheme!='https' or not parsed.hostname or not any(parsed.hostname==h or parsed.hostname.endswith('.'+h) for h in ('fut.gg','futbin.com','ea.com','easports.com')): continue
+        if parsed.scheme!='https' or not parsed.hostname or not any(parsed.hostname==h or parsed.hostname.endswith('.'+h) for h in ('fut.gg','futbin.com','ea.com','easports.com','pub-72feccf0cfbc486493323bf0d7c3a8b5.r2.dev')): continue
         try:
             with urlopen(url,timeout=8) as response:
                 if urlparse(response.geturl()).hostname != parsed.hostname: continue
