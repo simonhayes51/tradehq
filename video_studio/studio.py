@@ -34,7 +34,7 @@ def auth(fn):
         return fn(*a, **kw)
     return wrapped
 
-def cards():
+def cards(search=''):
     with connect(os.environ['DATABASE_URL'], row_factory=dict_row, options='-c default_transaction_read_only=on -c statement_timeout=15000') as db:
         return db.execute("""
         SELECT to_jsonb(futgg_players) AS raw, source_card_id, coalesce(display_name,name) AS name, rating,
@@ -42,8 +42,9 @@ def cards():
                passing, dribbling, defending, physicality
         FROM futgg_players
         WHERE game_year=%s AND is_active AND (released_at IS NULL OR released_at <= now())
+        AND (%s='' OR coalesce(display_name,name) ILIKE %s OR coalesce(squad,rarity,'') ILIKE %s)
         ORDER BY coalesce(released_at, first_seen_at) DESC NULLS LAST, rating DESC NULLS LAST, source_card_id DESC LIMIT 60
-        """,(YEAR,)).fetchall()
+        """,(YEAR,search,"%"+search+"%","%"+search+"%")).fetchall()
 
 def font(size):
     return ImageFont.truetype(FONT,size)
@@ -74,6 +75,18 @@ def card_art(card):
         except Exception: continue
     return None
 
+def bin_data(card):
+    with connect(os.environ['DATABASE_URL'], row_factory=dict_row, options='-c default_transaction_read_only=on -c statement_timeout=15000') as db:
+        return db.execute("""
+            SELECT date_trunc('day', captured_at AT TIME ZONE 'UTC')::date AS day,
+                   count(*) AS observations, percentile_cont(0.5) WITHIN GROUP (ORDER BY lowest_bin) AS median,
+                   min(lowest_bin) AS low, max(lowest_bin) AS high
+            FROM futgg_bin_history
+            WHERE source_card_id=%s AND game_year=%s AND platform=%s
+              AND captured_at >= now()-interval '14 days' AND captured_at <= now() AND lowest_bin>0
+            GROUP BY 1 ORDER BY 1
+        """,(card['source_card_id'],YEAR,PLATFORM)).fetchall()
+
 def sales_data(card):
     with connect(os.environ['DATABASE_URL'], row_factory=dict_row, options='-c default_transaction_read_only=on -c statement_timeout=15000') as db:
         return db.execute("""
@@ -96,6 +109,13 @@ def auto_script(c):
     if sales:
         latest=sales[-1]
         market=f"On {latest['day'].strftime('%d %B')}, the recorded median sale price was {int(latest['median']):,} coins, across {latest['sales']} captured sales. This is a sample of observed transactions, not the current buy now price or total market volume."
+    bins=c.get('bins') or []
+    if bins:
+        latest=bins[-1]
+        market+=f" The daily median observed buy now listing on {latest['day'].strftime('%d %B')} was {int(latest['median']):,} coins."
+        if len(bins)>1:
+            change=(latest['median']/bins[0]['median']-1)*100
+            market+=f" That is a change of {abs(change):.1f} percent {'up' if change>=0 else 'down'} from {bins[0]['day'].strftime('%d %B')}."
     profile=('The recorded player profile includes '+', '.join(details)+'.') if details else ''
     name=c['name']; pos=c['primary_position'] or 'listed position'; rating=c['rating']
     keys=('diving','handling','kicking','reflexes','speed','positioning') if pos=='GK' else ('pace','shooting','passing','dribbling','defending','physicality')
@@ -116,10 +136,11 @@ def frame(path, title, subtitle, caption, index, total, card=None, art=None):
         d.text((70,y),line,font=font(64),fill='white'); y+=78
     y=max(y+20,490)
     if card:
-        if mode==3 and card.get('sales'):
-            data=card['sales']; values=[float(x['median']) for x in data]
+        if mode==3 and (card.get('sales') or card.get('bins')):
+            use_bins=bool(card.get('bins')) and (not card.get('sales') or (index//4)%2==0)
+            data=card['bins'] if use_bins else card['sales']; values=[float(x['median']) for x in data]
             lo=min(values); hi=max(values); span=max(hi-lo,1)
-            d.text((75,y),'RECORDED SALES',font=font(48),fill='#ff761c')
+            d.text((75,y),'OBSERVED BIN' if use_bins else 'RECORDED SALES',font=font(48),fill='#ff761c')
             d.text((75,y+65),f"{int(values[-1]):,} coins",font=font(80),fill='white')
             d.text((75,y+160),f"{PLATFORM.upper()} | Daily median | UTC",font=font(30),fill='#b8c0cd')
             x0,x1=100,900; y0,y1=y+250,y+540
@@ -205,8 +226,8 @@ def render(job, title, subtitle, script, card=None):
 PAGE="""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>EAFC Studio</title>
 <style>body{background:#101216;color:#eee;font:16px system-ui;max-width:850px;margin:30px auto;padding:15px}h1{color:#ff761c}article,form{background:#20242d;padding:18px;border-radius:12px;margin:12px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:7px 0;background:#101216;color:white;border:1px solid #555;border-radius:6px}button{background:#ff761c;color:#111;font-weight:bold}a{color:#ffb36d}</style>
 <h1>EAFC.STUDIO</h1><p>FC{{year}} · Card library · Local rendering</p>
-{% if error %}<p>{{error}}</p>{% endif %}
-{% if not cards and not error %}<p>No eligible cards found for FC{{year}}. Check GAME_YEAR.</p>{% endif %}{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at or 'Release date unknown'}} · First detected {{c.raw.first_seen_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><button>Generate card breakdown</button></form></article>{% endfor %}
+<form method=get><input name=q placeholder='Search player or promo' value='{{request.args.get("q", "")}}'><button>Search cards</button></form>{% if error %}<p>{{error}}</p>{% endif %}
+{% if not cards and not error %}<p>No eligible cards found for FC{{year}}. Check GAME_YEAR.</p>{% endif %}{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at or 'Release date unknown'}} · First detected {{c.raw.first_seen_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><input type=hidden name=q value='{{request.args.get("q", "")}}'><button>Generate card breakdown</button></form></article>{% endfor %}
 <form method=post action="/render"><input type=hidden name=token value="{{token}}"><label>Headline</label><input name=title required maxlength=75 placeholder="TOTY release watch"><label>Card / promo facts</label><input name=subtitle required maxlength=140><label>Original commentary (aim for 170–210 words; check facts)</label><textarea name=script required rows=12 maxlength=2500></textarea><button>Render video</button></form>
 <h2>Render queue</h2>{% for id,status in jobs.items() %}<p>{{id[:8]}} · {{status}} {% if status=='Ready' %}<a href="/video/{{id}}.mp4">Download</a>{% endif %}</p>{% endfor %}
 <h2>Saved videos</h2>{% for file in videos %}<p><a href="/video/{{file}}">{{file}}</a></p>{% endfor %}<a href="/">Refresh</a>"""
@@ -215,7 +236,7 @@ TOKEN=secrets.token_urlsafe(32)
 @auth
 def home():
     error=None
-    try: data=cards()
+    try: data=cards(request.args.get('q','')[:100])
     except Exception: app.logger.exception('Database read failed'); data=[]; error='Database unavailable; check connection and schema.'
     return render_template_string(PAGE,cards=data,year=YEAR,error=error,token=TOKEN,jobs=dict(jobs),videos=sorted(p.name for p in OUT.glob('*.mp4')))
 
@@ -226,10 +247,12 @@ def submit():
     title=request.form.get('title','').strip(); subtitle=request.form.get('subtitle','').strip(); script=request.form.get('script','').strip()
     card=None
     if request.form.get('card_id'):
-        card=next((c for c in cards() if str(c['source_card_id'])==request.form['card_id']),None)
+        card=next((c for c in cards(request.form.get('q','')[:100]) if str(c['source_card_id'])==request.form['card_id']),None)
         if not card: abort(404)
         try: card['sales']=sales_data(card)
         except Exception: app.logger.exception('Sales lookup failed'); card['sales']=[]
+        try: card['bins']=bin_data(card)
+        except Exception: app.logger.exception('BIN lookup failed'); card['bins']=[]
         title=(str(card['name'])+' | Card breakdown')[:75]; subtitle=str(card['squad'] or card['rarity'] or 'Ultimate Team')[:140]; script=auto_script(card)
     if not (0<len(title)<=75 and 0<len(subtitle)<=140 and 130<=len(script.split())<=280 and len(script)<=2500): abort(400,'Check headline and script length')
     if not lock.acquire(blocking=False): abort(409,'Render already running')
