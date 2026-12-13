@@ -74,11 +74,28 @@ def card_art(card):
         except Exception: continue
     return None
 
+def sales_data(card):
+    with connect(os.environ['DATABASE_URL'], row_factory=dict_row, options='-c default_transaction_read_only=on -c statement_timeout=15000') as db:
+        return db.execute("""
+            SELECT date_trunc('day', approximate_sold_at AT TIME ZONE 'UTC')::date AS day,
+                   count(*) AS sales, percentile_cont(0.5) WITHIN GROUP (ORDER BY sold_price) AS median
+            FROM futgg_sales_history
+            WHERE source_card_id=%s AND game_year=%s AND platform=%s
+              AND approximate_sold_at >= now()-interval '14 days'
+              AND approximate_sold_at <= now() AND sold_price>0
+            GROUP BY 1 ORDER BY 1
+        """,(card['source_card_id'],YEAR,PLATFORM)).fetchall()
+
 def auto_script(c):
     raw=c.get('raw') or {}
     details=[]
     for key,label in [('skill_moves','star skill moves'),('weak_foot','star weak foot'),('height_cm','centimetres tall'),('foot','preferred foot'),('accelerate_type','acceleration type')]:
         if raw.get(key): details.append(f'{raw[key]} {label}')
+    sales=c.get('sales') or []
+    market='We are not quoting a live market price in this breakdown, so check the current listings before making a decision.'
+    if sales:
+        latest=sales[-1]
+        market=f"On {latest['day'].strftime('%d %B')}, the recorded median sale price was {int(latest['median']):,} coins, across {latest['sales']} captured sales. This is a sample of observed transactions, not the current buy now price or total market volume."
     profile=('The recorded player profile includes '+', '.join(details)+'.') if details else ''
     name=c['name']; pos=c['primary_position'] or 'listed position'; rating=c['rating']
     keys=('diving','handling','kicking','reflexes','speed','positioning') if pos=='GK' else ('pace','shooting','passing','dribbling','defending','physicality')
@@ -86,7 +103,7 @@ def auto_script(c):
     stats.sort(key=lambda x:x[1],reverse=True)
     facts=', '.join(f'{v} {k}' for k,v in stats)
     strongest=f'The highest face stat is {stats[0][0]} at {stats[0][1]}.' if stats else 'Detailed face stats are not available in this record.'
-    return f"""Here is a closer look at {name} in FC{YEAR}. This is a {rating} rated card, listed at {pos}. Before you decide whether this belongs in your team, look beyond the overall rating. {('The recorded face stats are '+facts+'.') if facts else ''} {strongest} {profile} Those numbers are a useful starting point, but they do not tell the whole story. Think about the role you actually need in your squad. For an attacking role, compare the movement and finishing attributes with your current player. For a midfield role, consider passing and ball control. For defensive duties, look at the defensive and physical attributes together. Chemistry, playstyles and the individual in game attributes can also change how a card feels. Do not assume a high overall rating automatically means better value. Compare the card with alternatives in the same position before spending coins. We are not quoting a live market price in this breakdown, so check the current listings before making a decision. Follow EAFC Live for more card breakdowns based on the recorded Ultimate Team data."""
+    return f"""Here is a closer look at {name} in FC{YEAR}. This is a {rating} rated card, listed at {pos}. Before you decide whether this belongs in your team, look beyond the overall rating. {('The recorded face stats are '+facts+'.') if facts else ''} {strongest} {profile} Those numbers are a useful starting point, but they do not tell the whole story. Think about the role you actually need in your squad. For an attacking role, compare the movement and finishing attributes with your current player. For a midfield role, consider passing and ball control. For defensive duties, look at the defensive and physical attributes together. Chemistry, playstyles and the individual in game attributes can also change how a card feels. Do not assume a high overall rating automatically means better value. Compare the card with alternatives in the same position before spending coins. {market} Follow EAFC Live for more card breakdowns based on the recorded Ultimate Team data."""
 
 def frame(path, title, subtitle, caption, index, total, card=None, art=None):
     im=Image.new('RGB',(1080,1920),'#101216'); d=ImageDraw.Draw(im)
@@ -99,7 +116,21 @@ def frame(path, title, subtitle, caption, index, total, card=None, art=None):
         d.text((70,y),line,font=font(64),fill='white'); y+=78
     y=max(y+20,490)
     if card:
-        if mode==0 or mode==3:
+        if mode==3 and card.get('sales'):
+            data=card['sales']; values=[float(x['median']) for x in data]
+            lo=min(values); hi=max(values); span=max(hi-lo,1)
+            d.text((75,y),'RECORDED SALES',font=font(48),fill='#ff761c')
+            d.text((75,y+65),f"{int(values[-1]):,} coins",font=font(80),fill='white')
+            d.text((75,y+160),f"{PLATFORM.upper()} | Daily median | UTC",font=font(30),fill='#b8c0cd')
+            x0,x1=100,900; y0,y1=y+250,y+540
+            days=max((data[-1]['day']-data[0]['day']).days,1)
+            pts=[(x0+(x1-x0)*(v['day']-data[0]['day']).days/days,y1-(y1-y0)*(float(v['median'])-lo)/span) for v in data]
+            for yy in (y0,(y0+y1)//2,y1): d.line((x0,yy,x1,yy),fill='#353b45',width=2)
+            if len(pts)>1: d.line(pts,fill='#ff761c',width=8)
+            for xx,yy in pts: d.ellipse((xx-8,yy-8,xx+8,yy+8),fill='white')
+            d.text((75,y1+20),str(data[0]['day']),font=font(30),fill='#b8c0cd')
+            d.text((680,y1+20),str(data[-1]['day']),font=font(30),fill='#b8c0cd')
+        elif mode==0 or mode==3:
             if art:
                 im.paste(art,(int((1080-art.width)/2),y),art)
             else:
@@ -197,8 +228,10 @@ def submit():
     if request.form.get('card_id'):
         card=next((c for c in cards() if str(c['source_card_id'])==request.form['card_id']),None)
         if not card: abort(404)
+        try: card['sales']=sales_data(card)
+        except Exception: app.logger.exception('Sales lookup failed'); card['sales']=[]
         title=(str(card['name'])+' | Card breakdown')[:75]; subtitle=str(card['squad'] or card['rarity'] or 'Ultimate Team')[:140]; script=auto_script(card)
-    if not (0<len(title)<=75 and 0<len(subtitle)<=140 and 130<=len(script.split())<=240 and len(script)<=2500): abort(400,'Check headline and script length')
+    if not (0<len(title)<=75 and 0<len(subtitle)<=140 and 130<=len(script.split())<=280 and len(script)<=2500): abort(400,'Check headline and script length')
     if not lock.acquire(blocking=False): abort(409,'Render already running')
     job=uuid.uuid4().hex; jobs[job]='Rendering'
     threading.Thread(target=render,args=(job,title,subtitle,script,card),daemon=True).start()
