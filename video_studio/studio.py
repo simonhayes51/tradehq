@@ -42,7 +42,7 @@ def cards():
                passing, dribbling, defending, physicality
         FROM futgg_players
         WHERE game_year=%s AND is_active AND (released_at IS NULL OR released_at <= now())
-        ORDER BY released_at DESC NULLS LAST, rating DESC NULLS LAST, source_card_id DESC LIMIT 60
+        ORDER BY coalesce(released_at, first_seen_at) DESC NULLS LAST, rating DESC NULLS LAST, source_card_id DESC LIMIT 60
         """,(YEAR,)).fetchall()
 
 def font(size):
@@ -75,12 +75,18 @@ def card_art(card):
     return None
 
 def auto_script(c):
+    raw=c.get('raw') or {}
+    details=[]
+    for key,label in [('skill_moves','star skill moves'),('weak_foot','star weak foot'),('height_cm','centimetres tall'),('foot','preferred foot'),('accelerate_type','acceleration type')]:
+        if raw.get(key): details.append(f'{raw[key]} {label}')
+    profile=('The recorded player profile includes '+', '.join(details)+'.') if details else ''
     name=c['name']; pos=c['primary_position'] or 'listed position'; rating=c['rating']
-    stats=[(k,c[k]) for k in ('pace','shooting','passing','dribbling','defending','physicality') if c.get(k) is not None]
+    keys=('diving','handling','kicking','reflexes','speed','positioning') if pos=='GK' else ('pace','shooting','passing','dribbling','defending','physicality')
+    stats=[(k,raw[k]) for k in keys if raw.get(k) is not None]
     stats.sort(key=lambda x:x[1],reverse=True)
     facts=', '.join(f'{v} {k}' for k,v in stats)
     strongest=f'The highest face stat is {stats[0][0]} at {stats[0][1]}.' if stats else 'Detailed face stats are not available in this record.'
-    return f"""Here is a closer look at {name} in FC{YEAR}. This is a {rating} rated card, listed at {pos}. Before you decide whether this belongs in your team, look beyond the overall rating. {('The recorded face stats are '+facts+'.') if facts else ''} {strongest} Those numbers are a useful starting point, but they do not tell the whole story. Think about the role you actually need in your squad. For an attacking role, compare the movement and finishing attributes with your current player. For a midfield role, consider passing and ball control. For defensive duties, look at the defensive and physical attributes together. Chemistry, playstyles and the individual in game attributes can also change how a card feels. Do not assume a high overall rating automatically means better value. Compare the card with alternatives in the same position before spending coins. We are not quoting a live market price in this breakdown, so check the current listings before making a decision. Follow EAFC Live for more card breakdowns based on the recorded Ultimate Team data."""
+    return f"""Here is a closer look at {name} in FC{YEAR}. This is a {rating} rated card, listed at {pos}. Before you decide whether this belongs in your team, look beyond the overall rating. {('The recorded face stats are '+facts+'.') if facts else ''} {strongest} {profile} Those numbers are a useful starting point, but they do not tell the whole story. Think about the role you actually need in your squad. For an attacking role, compare the movement and finishing attributes with your current player. For a midfield role, consider passing and ball control. For defensive duties, look at the defensive and physical attributes together. Chemistry, playstyles and the individual in game attributes can also change how a card feels. Do not assume a high overall rating automatically means better value. Compare the card with alternatives in the same position before spending coins. We are not quoting a live market price in this breakdown, so check the current listings before making a decision. Follow EAFC Live for more card breakdowns based on the recorded Ultimate Team data."""
 
 def frame(path, title, subtitle, caption, index, total, card=None, art=None):
     im=Image.new('RGB',(1080,1920),'#101216'); d=ImageDraw.Draw(im)
@@ -103,6 +109,9 @@ def frame(path, title, subtitle, caption, index, total, card=None, art=None):
                 for j,line in enumerate(wrap(d,card['name'],44,410)[:2]): d.text((340,y+320+j*50),line,font=font(44),fill='white')
         else:
             stats=[('PAC','pace'),('SHO','shooting'),('PAS','passing'),('DRI','dribbling'),('DEF','defending'),('PHY','physicality')]
+            if card.get('primary_position')=='GK':
+                stats=[('DIV','diving'),('HAN','handling'),('KIC','kicking'),('REF','reflexes'),('SPD','speed'),('POS','positioning')]
+                card={**card,**{k:(card.get('raw') or {}).get(k) for _,k in stats}}
             if mode==2: stats.sort(key=lambda item:card.get(item[1]) or 0,reverse=True)
             for j,(label,key) in enumerate(stats):
                 v=card.get(key)
@@ -166,7 +175,7 @@ PAGE="""<!doctype html><meta name=viewport content="width=device-width,initial-s
 <style>body{background:#101216;color:#eee;font:16px system-ui;max-width:850px;margin:30px auto;padding:15px}h1{color:#ff761c}article,form{background:#20242d;padding:18px;border-radius:12px;margin:12px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:7px 0;background:#101216;color:white;border:1px solid #555;border-radius:6px}button{background:#ff761c;color:#111;font-weight:bold}a{color:#ffb36d}</style>
 <h1>EAFC.STUDIO</h1><p>FC{{year}} · Card library · Local rendering</p>
 {% if error %}<p>{{error}}</p>{% endif %}
-{% if not cards and not error %}<p>No eligible cards found for FC{{year}}. Check GAME_YEAR.</p>{% endif %}{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at or 'Release date unknown'}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><button>Generate card breakdown</button></form></article>{% endfor %}
+{% if not cards and not error %}<p>No eligible cards found for FC{{year}}. Check GAME_YEAR.</p>{% endif %}{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at or 'Release date unknown'}} · First detected {{c.raw.first_seen_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><button>Generate card breakdown</button></form></article>{% endfor %}
 <form method=post action="/render"><input type=hidden name=token value="{{token}}"><label>Headline</label><input name=title required maxlength=75 placeholder="TOTY release watch"><label>Card / promo facts</label><input name=subtitle required maxlength=140><label>Original commentary (aim for 170–210 words; check facts)</label><textarea name=script required rows=12 maxlength=2500></textarea><button>Render video</button></form>
 <h2>Render queue</h2>{% for id,status in jobs.items() %}<p>{{id[:8]}} · {{status}} {% if status=='Ready' %}<a href="/video/{{id}}.mp4">Download</a>{% endif %}</p>{% endfor %}
 <h2>Saved videos</h2>{% for file in videos %}<p><a href="/video/{{file}}">{{file}}</a></p>{% endfor %}<a href="/">Refresh</a>"""
