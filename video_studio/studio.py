@@ -58,6 +58,25 @@ def wrap(draw, text, size, width):
         else: line=candidate
     return lines+[line]
 
+LOGO_URL = 'https://app.eafc.live/icons/icon-192x192.png'
+
+def site_logo():
+    path=OUT/'brand-logo.png'
+    try:
+        if path.exists():
+            with Image.open(path) as im: return im.convert('RGBA')
+        with urlopen(LOGO_URL,timeout=10) as response:
+            data=response.read(1_000_001)
+        if len(data)>1_000_000: raise ValueError('Logo too large')
+        with Image.open(BytesIO(data)) as im:
+            im.thumbnail((192,192))
+            logo=im.convert('RGBA')
+        logo.save(path)
+        return logo
+    except Exception:
+        app.logger.warning('Logo unavailable',exc_info=True)
+        return None
+
 def card_art(card):
     if not card: return None
     raw=card.get('raw') or {}
@@ -125,10 +144,13 @@ def auto_script(c):
     strongest=f'The highest face stat is {stats[0][0]} at {stats[0][1]}.' if stats else 'Detailed face stats are not available in this record.'
     return f"""Here is a closer look at {name} in FC{YEAR}. This is a {rating} rated card, listed at {pos}. Before you decide whether this belongs in your team, look beyond the overall rating. {('The recorded face stats are '+facts+'.') if facts else ''} {strongest} {profile} Those numbers are a useful starting point, but they do not tell the whole story. Think about the role you actually need in your squad. For an attacking role, compare the movement and finishing attributes with your current player. For a midfield role, consider passing and ball control. For defensive duties, look at the defensive and physical attributes together. Chemistry, playstyles and the individual in game attributes can also change how a card feels. Do not assume a high overall rating automatically means better value. Compare the card with alternatives in the same position before spending coins. {market} Follow EAFC Live for more card breakdowns based on the recorded Ultimate Team data."""
 
-def frame(path, title, subtitle, caption, index, total, card=None, art=None):
+def frame(path, title, subtitle, caption, index, total, card=None, art=None, logo=None):
     im=Image.new('RGB',(1080,1920),'#101216'); d=ImageDraw.Draw(im)
     d.rectangle((0,0,1080,18),fill='#ff761c')
-    d.text((70,90),'EAFC.LIVE',font=font(62),fill='#ff761c')
+    if logo is not None:
+        mark=logo.copy(); mark.thumbnail((100,100))
+        im.paste(mark,(70,65),mark)
+    d.text((190 if logo is not None else 70,90),'EAFC.LIVE',font=font(62),fill='#ff761c')
     d.text((70,185),'ULTIMATE TEAM  /  RELEASE WATCH',font=font(30),fill='#aab0bc')
     mode=index%4
     y=260
@@ -194,6 +216,7 @@ def render(job, title, subtitle, script, card=None):
         if pipeline is None: pipeline=KPipeline(lang_code='b',repo_id='hexgrad/Kokoro-82M')
         # Short caption blocks, with audio generated separately for accurate timing.
         art=card_art(card)
+        logo=site_logo()
         words=script.split()
         blocks=[' '.join(words[i:i+8]) for i in range(0,len(words),8)]
         with tempfile.TemporaryDirectory() as tmp:
@@ -205,7 +228,7 @@ def render(job, title, subtitle, script, card=None):
                 duration+=seconds
                 sf.write(p/'voice.wav',wav,24000)
                 jobs[job]=f'Rendering scene {i+1}/{len(blocks)}'
-                frame(p/'scene.png',title,subtitle,block,i,len(blocks),card,art)
+                frame(p/'scene.png',title,subtitle,block,i,len(blocks),card,art,logo)
                 seg=p/f'{i:03}.mp4'
                 run('ffmpeg','-y','-loop','1','-i',str(p/'scene.png'),'-i',str(p/'voice.wav'),
                     '-vf',"fps=24,format=yuv420p",
@@ -225,9 +248,9 @@ def render(job, title, subtitle, script, card=None):
 
 PAGE="""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>EAFC Studio</title>
 <style>body{background:#101216;color:#eee;font:16px system-ui;max-width:850px;margin:30px auto;padding:15px}h1{color:#ff761c}article,form{background:#20242d;padding:18px;border-radius:12px;margin:12px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:7px 0;background:#101216;color:white;border:1px solid #555;border-radius:6px}button{background:#ff761c;color:#111;font-weight:bold}a{color:#ffb36d}</style>
-<h1>EAFC.STUDIO</h1><p>FC{{year}} · Card library · Local rendering</p>
+<h1 style="display:flex;align-items:center;gap:14px"><img src="/brand-logo" width="56" height="56" alt="" onerror="this.style.display='none'">EAFC.STUDIO</h1><p>FC{{year}} · Card library · Local rendering</p>
 <form method=get><input name=q placeholder='Search player or promo' value='{{request.args.get("q", "")}}'><button>Search cards</button></form>{% if error %}<p>{{error}}</p>{% endif %}
-{% if not cards and not error %}<p>No eligible cards found for FC{{year}}. Check GAME_YEAR.</p>{% endif %}{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at or 'Release date unknown'}} · First detected {{c.raw.first_seen_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><input type=hidden name=q value='{{request.args.get("q", "")}}'><button>Generate card breakdown</button></form></article>{% endfor %}
+{% if not cards and not error %}<p>No eligible cards found for FC{{year}}. Check GAME_YEAR.</p>{% endif %}{% for c in cards %}<article>{% if c.raw.card_image_stored_url %}<img loading='lazy' src='{{c.raw.card_image_stored_url}}' alt='' style='width:100px;float:right;margin:0 0 8px 12px' onerror="this.style.display='none'">{% endif %}<b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at or 'Release date unknown'}} · First detected {{c.raw.first_seen_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><input type=hidden name=q value='{{request.args.get("q", "")}}'><button>Generate card breakdown</button></form></article>{% endfor %}
 <form method=post action="/render"><input type=hidden name=token value="{{token}}"><label>Headline</label><input name=title required maxlength=75 placeholder="TOTY release watch"><label>Card / promo facts</label><input name=subtitle required maxlength=140><label>Original commentary (aim for 170–210 words; check facts)</label><textarea name=script required rows=12 maxlength=2500></textarea><button>Render video</button></form>
 <h2>Render queue</h2>{% for id,status in jobs.items() %}<p>{{id[:8]}} · {{status}} {% if status=='Ready' %}<a href="/video/{{id}}.mp4">Download</a>{% endif %}</p>{% endfor %}
 <h2>Saved videos</h2>{% for file in videos %}<p><a href="/video/{{file}}">{{file}}</a></p>{% endfor %}<a href="/">Refresh</a>"""
@@ -259,6 +282,12 @@ def submit():
     job=uuid.uuid4().hex; jobs[job]='Rendering'
     threading.Thread(target=render,args=(job,title,subtitle,script,card),daemon=True).start()
     return redirect('/')
+
+@app.get('/brand-logo')
+@auth
+def brand_logo():
+    if site_logo() is None: abort(404)
+    return send_from_directory(OUT,'brand-logo.png',max_age=86400)
 
 @app.get('/video/<filename>')
 @auth
