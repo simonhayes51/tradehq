@@ -58,10 +58,10 @@ def wrap(draw, text, size, width):
         else: line=candidate
     return lines+[line]
 
-LOGO_URL = 'https://app.eafc.live/icons/icon-192x192.png'
+LOGO_URL = 'https://app.eafc.live/icons/icon-512x512.png'
 
 def site_logo():
-    path=OUT/'brand-logo.png'
+    path=OUT/'brand-logo-512.png'
     try:
         if path.exists():
             with Image.open(path) as im: return im.convert('RGBA')
@@ -69,7 +69,7 @@ def site_logo():
             data=response.read(1_000_001)
         if len(data)>1_000_000: raise ValueError('Logo too large')
         with Image.open(BytesIO(data)) as im:
-            im.thumbnail((192,192))
+            im.thumbnail((512,512))
             logo=im.convert('RGBA')
         logo.save(path)
         return logo
@@ -287,7 +287,7 @@ def submit():
 @auth
 def brand_logo():
     if site_logo() is None: abort(404)
-    return send_from_directory(OUT,'brand-logo.png',max_age=86400)
+    return send_from_directory(OUT,'brand-logo-512.png',max_age=86400)
 
 @app.get('/video/<filename>')
 @auth
