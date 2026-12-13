@@ -41,9 +41,8 @@ def cards():
                primary_position, rarity, squad, released_at, pace, shooting,
                passing, dribbling, defending, physicality
         FROM futgg_players
-        WHERE game_year=%s AND is_active AND released_at IS NOT NULL
-        AND released_at <= now()
-        ORDER BY released_at DESC, rating DESC LIMIT 60
+        WHERE game_year=%s AND is_active AND (released_at IS NULL OR released_at <= now())
+        ORDER BY released_at DESC NULLS LAST, rating DESC NULLS LAST, source_card_id DESC LIMIT 60
         """,(YEAR,)).fetchall()
 
 def font(size):
@@ -165,9 +164,9 @@ def render(job, title, subtitle, script, card=None):
 
 PAGE="""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>EAFC Studio</title>
 <style>body{background:#101216;color:#eee;font:16px system-ui;max-width:850px;margin:30px auto;padding:15px}h1{color:#ff761c}article,form{background:#20242d;padding:18px;border-radius:12px;margin:12px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:7px 0;background:#101216;color:white;border:1px solid #555;border-radius:6px}button{background:#ff761c;color:#111;font-weight:bold}a{color:#ffb36d}</style>
-<h1>EAFC.STUDIO</h1><p>FC{{year}} · Release watch · Local rendering</p>
+<h1>EAFC.STUDIO</h1><p>FC{{year}} · Card library · Local rendering</p>
 {% if error %}<p>{{error}}</p>{% endif %}
-{% if not cards and not error %}<p>No released cards found for FC{{year}}. Check GAME_YEAR and release dates.</p>{% endif %}{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><button>Generate card breakdown</button></form></article>{% endfor %}
+{% if not cards and not error %}<p>No eligible cards found for FC{{year}}. Check GAME_YEAR.</p>{% endif %}{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at or 'Release date unknown'}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><button>Generate card breakdown</button></form></article>{% endfor %}
 <form method=post action="/render"><input type=hidden name=token value="{{token}}"><label>Headline</label><input name=title required maxlength=75 placeholder="TOTY release watch"><label>Card / promo facts</label><input name=subtitle required maxlength=140><label>Original commentary (aim for 170–210 words; check facts)</label><textarea name=script required rows=12 maxlength=2500></textarea><button>Render video</button></form>
 <h2>Render queue</h2>{% for id,status in jobs.items() %}<p>{{id[:8]}} · {{status}} {% if status=='Ready' %}<a href="/video/{{id}}.mp4">Download</a>{% endif %}</p>{% endfor %}
 <h2>Saved videos</h2>{% for file in videos %}<p><a href="/video/{{file}}">{{file}}</a></p>{% endfor %}<a href="/">Refresh</a>"""
