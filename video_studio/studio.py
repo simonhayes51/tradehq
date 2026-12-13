@@ -7,6 +7,10 @@ from psycopg import connect
 from psycopg.rows import dict_row
 from PIL import Image, ImageDraw, ImageFont
 import soundfile as sf
+import re
+from urllib.parse import urlparse
+from urllib.request import urlopen
+from io import BytesIO
 import numpy as np
 
 app = Flask(__name__)
@@ -33,13 +37,13 @@ def auth(fn):
 def cards():
     with connect(os.environ['DATABASE_URL'], row_factory=dict_row, options='-c default_transaction_read_only=on -c statement_timeout=15000') as db:
         return db.execute("""
-        SELECT source_card_id, coalesce(display_name,name) AS name, rating,
+        SELECT to_jsonb(futgg_players) AS raw, source_card_id, coalesce(display_name,name) AS name, rating,
                primary_position, rarity, squad, released_at, pace, shooting,
                passing, dribbling, defending, physicality
         FROM futgg_players
         WHERE game_year=%s AND is_active AND released_at IS NOT NULL
-        AND released_at >= now() - interval '7 days' AND released_at <= now()
-        ORDER BY released_at DESC, rating DESC LIMIT 40
+        AND released_at <= now()
+        ORDER BY released_at DESC, rating DESC LIMIT 60
         """,(YEAR,)).fetchall()
 
 def font(size):
@@ -54,21 +58,67 @@ def wrap(draw, text, size, width):
         else: line=candidate
     return lines+[line]
 
-def frame(path, title, subtitle, caption, index, total):
+def card_art(card):
+    if not card: return None
+    raw=card.get('raw') or {}
+    for key in ('card_image_url','card_art_url','image_url','card_image','image','player_image_url','face_image_url'):
+        url=raw.get(key)
+        if not isinstance(url,str): continue
+        parsed=urlparse(url)
+        if parsed.scheme!='https' or not parsed.hostname or not any(parsed.hostname==h or parsed.hostname.endswith('.'+h) for h in ('fut.gg','futbin.com','ea.com','easports.com')): continue
+        try:
+            with urlopen(url,timeout=8) as response:
+                if urlparse(response.geturl()).hostname != parsed.hostname: continue
+                data=response.read(5_000_001)
+            if len(data)>5_000_000: continue
+            im=Image.open(BytesIO(data)); im.thumbnail((550,650)); return im.convert('RGBA')
+        except Exception: continue
+    return None
+
+def auto_script(c):
+    name=c['name']; pos=c['primary_position'] or 'listed position'; rating=c['rating']
+    stats=[(k,c[k]) for k in ('pace','shooting','passing','dribbling','defending','physicality') if c.get(k) is not None]
+    stats.sort(key=lambda x:x[1],reverse=True)
+    facts=', '.join(f'{v} {k}' for k,v in stats)
+    strongest=f'The highest face stat is {stats[0][0]} at {stats[0][1]}.' if stats else 'Detailed face stats are not available in this record.'
+    return f"""Here is a closer look at {name} in FC{YEAR}. This is a {rating} rated card, listed at {pos}. Before you decide whether this belongs in your team, look beyond the overall rating. {('The recorded face stats are '+facts+'.') if facts else ''} {strongest} Those numbers are a useful starting point, but they do not tell the whole story. Think about the role you actually need in your squad. For an attacking role, compare the movement and finishing attributes with your current player. For a midfield role, consider passing and ball control. For defensive duties, look at the defensive and physical attributes together. Chemistry, playstyles and the individual in game attributes can also change how a card feels. Do not assume a high overall rating automatically means better value. Compare the card with alternatives in the same position before spending coins. We are not quoting a live market price in this breakdown, so check the current listings before making a decision. Follow EAFC Live for more card breakdowns based on the recorded Ultimate Team data."""
+
+def frame(path, title, subtitle, caption, index, total, card=None, art=None):
     im=Image.new('RGB',(1080,1920),'#101216'); d=ImageDraw.Draw(im)
     d.rectangle((0,0,1080,18),fill='#ff761c')
     d.text((70,90),'EAFC.LIVE',font=font(62),fill='#ff761c')
     d.text((70,185),'ULTIMATE TEAM  /  RELEASE WATCH',font=font(30),fill='#aab0bc')
-    d.rounded_rectangle((70,310,970,1180),radius=40,fill='#20242d')
-    y=380
-    for line in wrap(d,title,76,810):
-        d.text((110,y),line,font=font(76),fill='white'); y+=95
-    y=max(y+40,720)
-    for line in wrap(d,subtitle,48,810):
-        d.text((110,y),line,font=font(48),fill='#ffb36d'); y+=65
-    y=1300
-    for line in wrap(d,caption,48,870):
-        d.text((80,y),line,font=font(48),fill='white'); y+=65
+    mode=index%4
+    y=260
+    for line in wrap(d,title,64,850)[:3]:
+        d.text((70,y),line,font=font(64),fill='white'); y+=78
+    y=max(y+20,490)
+    if card:
+        if mode==0 or mode==3:
+            if art:
+                im.paste(art,(int((1080-art.width)/2),y),art)
+            else:
+                d.rounded_rectangle((290,y,790,y+450),radius=45,fill='#292e38',outline='#ff761c',width=5)
+                d.text((340,y+45),str(card['rating']),font=font(150),fill='#ff761c')
+                d.text((340,y+235),str(card['primary_position'] or ''),font=font(60),fill='white')
+                for j,line in enumerate(wrap(d,card['name'],44,410)[:2]): d.text((340,y+320+j*50),line,font=font(44),fill='white')
+        else:
+            stats=[('PAC','pace'),('SHO','shooting'),('PAS','passing'),('DRI','dribbling'),('DEF','defending'),('PHY','physicality')]
+            if mode==2: stats.sort(key=lambda item:card.get(item[1]) or 0,reverse=True)
+            for j,(label,key) in enumerate(stats):
+                v=card.get(key)
+                yy=y+j*94
+                d.text((75,yy),label,font=font(38),fill='#b8c0cd')
+                d.rounded_rectangle((200,yy+12,820,yy+46),radius=17,fill='#353b45')
+                if v is not None and v>0: d.rounded_rectangle((200,yy+12,200+620*min(v,99)/99,yy+46),radius=12,fill='#ff761c')
+                d.text((850,yy),str(v) if v is not None else '—',font=font(42),fill='white')
+    else:
+        for line in wrap(d,subtitle,54,850)[:5]:
+            d.text((75,y),line,font=font(54),fill='#ffb36d'); y+=75
+    d.rounded_rectangle((55,1250,975,1600),radius=28,fill='#20242d')
+    y=1280
+    for j,line in enumerate(wrap(d,caption,56,850)[:5]):
+        d.text((80,y),line,font=font(56),fill='#ffb36d' if j==0 else 'white'); y+=62
     d.rectangle((70,1650,970,1660),fill='#353b45')
     d.rectangle((70,1650,70+900*(index+1)/total,1660),fill='#ff761c')
     d.text((70,1710),'EAFC.LIVE  •  FC'+str(YEAR),font=font(32),fill='#aab0bc')
@@ -77,14 +127,15 @@ def frame(path, title, subtitle, caption, index, total):
 def run(*args):
     subprocess.run(args,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=600)
 
-def render(job, title, subtitle, script):
+def render(job, title, subtitle, script, card=None):
     global pipeline
     try:
         from kokoro import KPipeline
         if pipeline is None: pipeline=KPipeline(lang_code='b',repo_id='hexgrad/Kokoro-82M')
         # Short caption blocks, with audio generated separately for accurate timing.
+        art=card_art(card)
         words=script.split()
-        blocks=[' '.join(words[i:i+12]) for i in range(0,len(words),12)]
+        blocks=[' '.join(words[i:i+8]) for i in range(0,len(words),8)]
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp); segments=[]; duration=0
             for i, block in enumerate(blocks):
@@ -93,10 +144,11 @@ def render(job, title, subtitle, script):
                 wav=np.concatenate(audio); seconds=len(wav)/24000
                 duration+=seconds
                 sf.write(p/'voice.wav',wav,24000)
-                frame(p/'scene.png',title,subtitle,block,i,len(blocks))
+                jobs[job]=f'Rendering scene {i+1}/{len(blocks)}'
+                frame(p/'scene.png',title,subtitle,block,i,len(blocks),card,art)
                 seg=p/f'{i:03}.mp4'
                 run('ffmpeg','-y','-loop','1','-i',str(p/'scene.png'),'-i',str(p/'voice.wav'),
-                    '-vf',"scale=2160:3840,zoompan=z='min(zoom+0.0005,1.04)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30,format=yuv420p",
+                    '-vf',"fps=24,format=yuv420p",
                     '-c:v','libx264','-preset','veryfast','-threads','2','-c:a','aac','-ar','48000','-ac','2','-shortest',str(seg))
                 segments.append(seg)
             if duration<61: raise ValueError(f'Narration is only {duration:.0f}s; expand script for a 61+ second video.')
@@ -115,7 +167,7 @@ PAGE="""<!doctype html><meta name=viewport content="width=device-width,initial-s
 <style>body{background:#101216;color:#eee;font:16px system-ui;max-width:850px;margin:30px auto;padding:15px}h1{color:#ff761c}article,form{background:#20242d;padding:18px;border-radius:12px;margin:12px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:7px 0;background:#101216;color:white;border:1px solid #555;border-radius:6px}button{background:#ff761c;color:#111;font-weight:bold}a{color:#ffb36d}</style>
 <h1>EAFC.STUDIO</h1><p>FC{{year}} · Release watch · Local rendering</p>
 {% if error %}<p>{{error}}</p>{% endif %}
-{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p></article>{% endfor %}
+{% if not cards and not error %}<p>No released cards found for FC{{year}}. Check GAME_YEAR and release dates.</p>{% endif %}{% for c in cards %}<article><b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><button>Generate card breakdown</button></form></article>{% endfor %}
 <form method=post action="/render"><input type=hidden name=token value="{{token}}"><label>Headline</label><input name=title required maxlength=75 placeholder="TOTY release watch"><label>Card / promo facts</label><input name=subtitle required maxlength=140><label>Original commentary (aim for 170–210 words; check facts)</label><textarea name=script required rows=12 maxlength=2500></textarea><button>Render video</button></form>
 <h2>Render queue</h2>{% for id,status in jobs.items() %}<p>{{id[:8]}} · {{status}} {% if status=='Ready' %}<a href="/video/{{id}}.mp4">Download</a>{% endif %}</p>{% endfor %}
 <h2>Saved videos</h2>{% for file in videos %}<p><a href="/video/{{file}}">{{file}}</a></p>{% endfor %}<a href="/">Refresh</a>"""
@@ -133,10 +185,15 @@ def home():
 def submit():
     if not secrets.compare_digest(request.form.get('token',''),TOKEN): abort(403)
     title=request.form.get('title','').strip(); subtitle=request.form.get('subtitle','').strip(); script=request.form.get('script','').strip()
+    card=None
+    if request.form.get('card_id'):
+        card=next((c for c in cards() if str(c['source_card_id'])==request.form['card_id']),None)
+        if not card: abort(404)
+        title=(str(card['name'])+' | Card breakdown')[:75]; subtitle=str(card['squad'] or card['rarity'] or 'Ultimate Team')[:140]; script=auto_script(card)
     if not (0<len(title)<=75 and 0<len(subtitle)<=140 and 130<=len(script.split())<=240 and len(script)<=2500): abort(400,'Check headline and script length')
     if not lock.acquire(blocking=False): abort(409,'Render already running')
     job=uuid.uuid4().hex; jobs[job]='Rendering'
-    threading.Thread(target=render,args=(job,title,subtitle,script),daemon=True).start()
+    threading.Thread(target=render,args=(job,title,subtitle,script,card),daemon=True).start()
     return redirect('/')
 
 @app.get('/video/<filename>')
