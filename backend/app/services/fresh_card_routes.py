@@ -74,7 +74,7 @@ def install_fresh_player_detail_route(application) -> None:
             "intelligence": market._serialize_intelligence(ci),
         }
 
-        if exit_quality_unlocked:
+        if exit_quality_unlocked and getattr(provider, "platform", "ps5") == "ps5":
             try:
                 payload["exit_quality"] = await exit_quality_for_card(
                     provider._pool,

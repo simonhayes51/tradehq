@@ -86,3 +86,31 @@ def test_detail_chart_history_uses_the_same_active_market():
     assert sales_args[3:] == (27, "ps5")
     assert "game_year = $3" in bin_query and "platform = $4" in bin_query
     assert bin_args[2:] == (27, "ps5")
+
+
+def test_pc_reads_are_isolated_for_the_same_card_and_year():
+    conn = _Connection()
+    pc = market.FutggMarketDataProvider(_Pool(conn), "pc")
+    with patch.object(market, "active_game_year", return_value=27):
+        asyncio.run(pc.get_live_card_market_state(7))
+        asyncio.run(pc.get_sales_series(7, days=7))
+        asyncio.run(pc.get_price_history(7))
+        asyncio.run(pc.get_sales_by_ids([7]))
+        asyncio.run(pc.get_bin_observations_by_ids([7]))
+    assert all(args[-1] == "pc" for _, _, args in conn.calls)
+    assert "p.pc_price_checked_at" in conn.calls[0][1]
+    for i in (0, 2, 4):
+        assert "FROM futgg_pc_bins" in conn.calls[i][1]
+
+
+def test_pc_feed_requires_pc_scoring_and_exact_bin_match():
+    from app.services.snapshot_market_surfaces import load_market_surface_pairs
+    conn = _Connection()
+    provider = market.FutggMarketDataProvider(_Pool(conn), "pc")
+    assert asyncio.run(load_market_surface_pairs(provider)) == []
+    _, query, args = conn.calls[0]
+    assert "FROM futgg_pc_current_intelligence" in query
+    assert "JOIN futgg_pc_market_snapshot" in query
+    assert "m.current_bin = c.current_bin" in query
+    assert "m.game_year = $2" in query
+    assert args[-1] == market.active_game_year()

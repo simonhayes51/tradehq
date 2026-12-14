@@ -149,7 +149,8 @@ async def run_scan(provider, pool, *, persist: bool = True) -> ScanMetrics:
     started = time.monotonic()
     metrics = ScanMetrics(started_at=datetime.now(timezone.utc))
 
-    by_segment = await provider.select_candidates_by_segment(exclude_recently_evaluated=True)
+    pc = getattr(provider, "platform", "ps5") == "pc"
+    by_segment = await provider.select_candidates_by_segment(exclude_recently_evaluated=not pc)
 
     # De-duplicate across segments, remembering which segment first
     # surfaced each card so per-segment attribution stays meaningful.
@@ -220,12 +221,16 @@ async def run_scan(provider, pool, *, persist: bool = True) -> ScanMetrics:
     if persist and all_evaluated:
         # Mutable current state for every successful evaluation. This write
         # is intentionally separate from the immutable recommendation corpus.
-        metrics.current_state_written = await upsert_current_intelligence(pool, all_evaluated)
+        if pc:
+            from app.services.futgg_current_intelligence_store import upsert_pc
+            metrics.current_state_written = await upsert_pc(pool, all_evaluated)
+        else:
+            metrics.current_state_written = await upsert_current_intelligence(pool, all_evaluated)
 
-    if persist and to_persist:
+    if persist and not pc and to_persist:
         metrics.recommendations_written = await record_many(pool, to_persist)
 
-    if persist and all_evaluated:
+    if persist and not pc and all_evaluated:
         # Stamp only cards that were actually evaluated successfully - not a
         # malformed row that happened to be selected but threw before an
         # intelligence result existed.
@@ -247,9 +252,9 @@ async def run_scan(provider, pool, *, persist: bool = True) -> ScanMetrics:
         metrics.total_player_pool = int(total or 0)
         async with pool.acquire() as conn:
             snapshot_age = await conn.fetchval(
-                """
+                f"""
                 SELECT EXTRACT(EPOCH FROM (now() - max(snapshot_computed_at))) / 60.0
-                FROM futgg_market_snapshot
+                FROM {"futgg_pc_market_snapshot" if pc else "futgg_market_snapshot"}
                 """
             )
         if snapshot_age is not None:
@@ -345,6 +350,32 @@ async def coverage_report(pool) -> Dict[str, Any]:
         ],
         "segment_config": segment_summary(),
     }
+
+
+async def pc_refresher_loop(pool, dsn: str, poll_seconds: int = 600) -> None:
+    """Refresh before each PC scan, off the web pool and independent of console."""
+    import asyncpg
+    from app.services.market_data_provider import FutggMarketDataProvider, REFRESH_TIMEOUT_SECONDS
+
+    provider = FutggMarketDataProvider(pool, "pc")
+    await asyncio.sleep(65)
+    while True:
+        try:
+            conn = await asyncpg.connect(dsn)
+            try:
+                if await conn.fetchval("SELECT pg_try_advisory_lock(hashtext('tradehq_pc_scan'))"):
+                    await conn.execute(
+                        "REFRESH MATERIALIZED VIEW CONCURRENTLY futgg_pc_market_snapshot",
+                        timeout=REFRESH_TIMEOUT_SECONDS,
+                    )
+                    metrics = await run_scan(provider, pool)
+                    log.info("PC scan evaluated=%d buys=%d", metrics.unique_cards_evaluated,
+                             metrics.buy_signals_total)
+            finally:
+                await conn.close()
+        except Exception:
+            log.exception("PC market scan failed")
+        await asyncio.sleep(poll_seconds)
 
 
 async def refresher_loop(pool, poll_seconds: int = 600) -> None:

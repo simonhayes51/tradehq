@@ -610,8 +610,14 @@ class FutggMarketDataProvider(MarketDataProvider):
     pipeline_heartbeats on the core pool (app/db.py::get_core_pool()) -
     never opens its own connection."""
 
-    def __init__(self, pool: asyncpg.Pool):
+    def __init__(self, pool: asyncpg.Pool, platform: str = "ps5"):
         self._pool = pool
+        if platform not in ("ps5", "pc"):
+            raise ValueError("Unknown market")
+        self.platform = platform
+        self.snapshot = "futgg_pc_market_snapshot" if platform == "pc" else "futgg_market_snapshot"
+        self.bins = "futgg_pc_bins" if platform == "pc" else "futgg_bin_history"
+        self.checked_column = "pc_price_checked_at" if platform == "pc" else "price_checked_at"
 
     # -------------------------------------------------------------------
     # MarketDataProvider surface
@@ -620,7 +626,7 @@ class FutggMarketDataProvider(MarketDataProvider):
     async def get_player(self, card_id: int) -> Optional[Dict[str, Any]]:
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                f"SELECT {await resolve_snapshot_columns(conn)} FROM futgg_market_snapshot "
+                f"SELECT {await resolve_snapshot_columns(conn)} FROM {self.snapshot} "
                 f"WHERE source_card_id = $1 AND game_year = $2",
                 card_id, active_game_year(),
             )
@@ -650,7 +656,7 @@ class FutggMarketDataProvider(MarketDataProvider):
             return {}
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
-                f"SELECT {await resolve_snapshot_columns(conn)} FROM futgg_market_snapshot "
+                f"SELECT {await resolve_snapshot_columns(conn)} FROM {self.snapshot} "
                 f"WHERE source_card_id = ANY($1::bigint[]) AND game_year = $2",
                 list(card_ids), active_game_year(),
             )
@@ -702,22 +708,24 @@ class FutggMarketDataProvider(MarketDataProvider):
             )
 
     async def get_current_price(self, card_id: int, platform: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        # The public app is currently console-priced. History rows carry
+        if platform and platform != self.platform:
+            return await FutggMarketDataProvider(self._pool, platform).get_current_price(card_id)
+        # History rows carry
         # both game cycle and platform, so a card id alone is not a unique
         # market identity.
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                """
+                f"""
                 SELECT lowest_bin, price_range_low, price_range_high,
                        source_age_text, captured_at
-                FROM futgg_bin_history
+                FROM {self.bins}
                 WHERE source_card_id = $1
                   AND game_year = $2
                   AND platform = $3
                 ORDER BY captured_at DESC
                 LIMIT 1
                 """,
-                card_id, active_game_year(), platform or "ps5",
+                card_id, active_game_year(), platform or self.platform,
             )
         if row is None:
             return None
@@ -748,7 +756,7 @@ class FutggMarketDataProvider(MarketDataProvider):
                 ORDER BY approximate_sold_at DESC
                 LIMIT $2
                 """,
-                card_id, bounded_limit, active_game_year(), "ps5",
+                card_id, bounded_limit, active_game_year(), self.platform,
             )
         return [dict(r) for r in rows]
 
@@ -764,14 +772,14 @@ class FutggMarketDataProvider(MarketDataProvider):
         """
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
-                """
+                f"""
                 WITH latest_bin AS (
                     SELECT lowest_bin AS current_bin,
                            price_range_low,
                            price_range_high,
                            source_age_text AS bin_source_age_text,
                            captured_at AS bin_captured_at
-                    FROM futgg_bin_history
+                    FROM {self.bins}
                     WHERE source_card_id = $1
                       AND game_year = $2
                       AND platform = $3
@@ -818,7 +826,7 @@ class FutggMarketDataProvider(MarketDataProvider):
                        lb.price_range_high,
                        lb.bin_source_age_text,
                        lb.bin_captured_at,
-                       GREATEST(p.price_checked_at, lb.bin_captured_at) AS bin_checked_at,
+                       GREATEST(p.{self.checked_column}, lb.bin_captured_at) AS bin_checked_at,
                        coalesce(ss.sales_count, 0) AS sales_count,
                        ss.sales_median,
                        coalesce(t.sales_trimmed_mean, ss.sales_median) AS sales_trimmed_mean,
@@ -859,7 +867,7 @@ class FutggMarketDataProvider(MarketDataProvider):
                 WHERE p.source_card_id = $1
                   AND p.game_year = $2
                 """,
-                card_id, active_game_year(), "ps5",
+                card_id, active_game_year(), self.platform,
             )
         return dict(row) if row is not None else None
 
@@ -883,6 +891,8 @@ class FutggMarketDataProvider(MarketDataProvider):
         mean another migration on the busiest table in the system for
         data that needs no aggregation.
         """
+        if self.platform == "pc":
+            return {"checked_at": None, "never_checked": None, "status": None}
         async with self._pool.acquire() as conn:
             try:
                 row = await conn.fetchrow(
@@ -936,7 +946,7 @@ class FutggMarketDataProvider(MarketDataProvider):
                 ORDER BY approximate_sold_at DESC
                 LIMIT $3
                 """,
-                card_id, bounded_days, bounded_limit, active_game_year(), "ps5",
+                card_id, bounded_days, bounded_limit, active_game_year(), self.platform,
             )
         return [dict(r) for r in rows]
 
@@ -945,30 +955,30 @@ class FutggMarketDataProvider(MarketDataProvider):
         async with self._pool.acquire() as conn:
             if interval:
                 rows = await conn.fetch(
-                    """
+                    f"""
                     SELECT lowest_bin, price_range_low, price_range_high,
                            source_age_text, captured_at
-                    FROM futgg_bin_history
+                    FROM {self.bins}
                     WHERE source_card_id = $1
                       AND captured_at >= now() - $2::interval
                       AND game_year = $3
                       AND platform = $4
                     ORDER BY captured_at DESC
                     """,
-                    card_id, interval, active_game_year(), "ps5",
+                    card_id, interval, active_game_year(), self.platform,
                 )
             else:
                 rows = await conn.fetch(
-                    """
+                    f"""
                     SELECT lowest_bin, price_range_low, price_range_high,
                            source_age_text, captured_at
-                    FROM futgg_bin_history
+                    FROM {self.bins}
                     WHERE source_card_id = $1
                       AND game_year = $2
                       AND platform = $3
                     ORDER BY captured_at DESC
                     """,
-                    card_id, active_game_year(), "ps5",
+                    card_id, active_game_year(), self.platform,
                 )
         return [dict(r) for r in rows]
 
@@ -1014,7 +1024,7 @@ class FutggMarketDataProvider(MarketDataProvider):
                 ) s
                 """,
                 list(card_ids), max(1, min(limit_per_card, MAX_RECENT_SALES)),
-                active_game_year(), "ps5",
+                active_game_year(), self.platform,
             )
         out: Dict[int, List[Dict[str, Any]]] = {}
         for row in rows:
@@ -1040,7 +1050,7 @@ class FutggMarketDataProvider(MarketDataProvider):
         2500-row-capped LATERAL shape get_sales_by_ids uses above and for
         the same reason - reused rather than duplicated.
         """
-        return await load_bin_observations(self._pool, card_ids)
+        return await load_bin_observations(self._pool, card_ids, platform=self.platform)
 
     async def select_candidates_by_segment(
         self, *, exclude_recently_evaluated: bool = False,
@@ -1089,13 +1099,13 @@ class FutggMarketDataProvider(MarketDataProvider):
                     recency_filter = f"""
                       AND NOT EXISTS (
                           SELECT 1 FROM futgg_scan_cursor sc
-                          WHERE sc.source_card_id = futgg_market_snapshot.source_card_id
+                          WHERE sc.source_card_id = {self.snapshot}.source_card_id
                             AND sc.last_evaluated_at > now() - interval '{segment.refresh_minutes} minutes'
                       )
                     """
                 sql = f"""
                     SELECT {columns}
-                    FROM futgg_market_snapshot
+                    FROM {self.snapshot}
                     WHERE game_year = $2
                       AND is_tradeable IS DISTINCT FROM FALSE
                       AND price_tier NOT IN ({EXCLUDED_PRICE_TIERS_SQL})
@@ -1227,7 +1237,7 @@ class FutggMarketDataProvider(MarketDataProvider):
                     SELECT *
                     FROM (
                         SELECT {columns}
-                        FROM futgg_market_snapshot
+                        FROM {self.snapshot}
                         {where_clause}
                         UNION ALL
                         SELECT {_BASE_PLAYER_FALLBACK_COLUMNS}
@@ -1235,7 +1245,7 @@ class FutggMarketDataProvider(MarketDataProvider):
                         {where_clause}
                           AND NOT EXISTS (
                               SELECT 1
-                              FROM futgg_market_snapshot s
+                              FROM {self.snapshot} s
                               WHERE s.source_card_id = p.source_card_id
                                 AND s.game_year = p.game_year
                           )
@@ -1248,7 +1258,7 @@ class FutggMarketDataProvider(MarketDataProvider):
             else:
                 sql = f"""
                     SELECT {columns}
-                    FROM futgg_market_snapshot
+                    FROM {self.snapshot}
                     {where_clause}
                     ORDER BY {order_clause}
                     LIMIT ${len(args) - 1} OFFSET ${len(args)}
@@ -1273,7 +1283,7 @@ class FutggMarketDataProvider(MarketDataProvider):
         args: List[Any] = []
         _apply_common_filters(where, args, filters)
         where_clause = f"WHERE {' AND '.join(where)}" if where else ""
-        sql = f"SELECT count(*) FROM futgg_market_snapshot {where_clause}"
+        sql = f"SELECT count(*) FROM {self.snapshot} {where_clause}"
         async with self._pool.acquire() as conn:
             total = int(await conn.fetchval(sql, *args))
             if _supports_base_player_fallback(filters):
@@ -1284,7 +1294,7 @@ class FutggMarketDataProvider(MarketDataProvider):
                     {where_clause}
                       AND NOT EXISTS (
                           SELECT 1
-                          FROM futgg_market_snapshot s
+                          FROM {self.snapshot} s
                           WHERE s.source_card_id = p.source_card_id
                             AND s.game_year = p.game_year
                       )
@@ -1297,10 +1307,29 @@ class FutggMarketDataProvider(MarketDataProvider):
     # Freshness / heartbeat surface
     # -------------------------------------------------------------------
 
+    async def pc_price_drops(self) -> List[Dict[str, Any]]:
+        """Observed asks for research only. Never substitute these for sales."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT source_card_id, name, rating, rarity, current_bin, previous_bin,
+                       round(100.0 * (previous_bin - current_bin) / nullif(previous_bin, 0), 1) AS drop_pct
+                FROM futgg_pc_market_snapshot
+                WHERE game_year = $1 AND is_tradeable IS NOT FALSE
+                  AND current_bin > 0 AND current_bin <= previous_bin * 0.95
+                  AND bin_checked_at >= now() - interval '10 minutes'
+                  AND previous_bin_at >= now() - interval '100 minutes'
+                ORDER BY drop_pct DESC, source_card_id LIMIT 6
+                """, active_game_year(),
+            )
+        return [dict(row) for row in rows]
+
     async def get_freshness_summary(self) -> Dict[str, Any]:
         async with self._pool.acquire() as conn:
+            bulk_worker = "futgg_bulk_price_sync_pc" if self.platform == "pc" else "futgg_bulk_price_sync"
+            sales_worker = "futgg_sales_sync_pc" if self.platform == "pc" else "futgg_sales_sync"
             heartbeats = await conn.fetch(
-                """
+                f"""
                 SELECT worker, last_run_at, ok, detail
                 FROM pipeline_heartbeats
                 -- The three collectors that are actually deployed:
@@ -1322,19 +1351,19 @@ class FutggMarketDataProvider(MarketDataProvider):
                 -- to near-zero throughput.
                 WHERE worker IN (
                     'futgg_player_sync',
-                    'futgg_bulk_price_sync',
-                    'futgg_sales_sync'
+                    '{bulk_worker}',
+                    '{sales_worker}'
                 )
                 """
             )
             totals = await conn.fetchrow(
-                """
+                f"""
                 SELECT
                     count(*) FILTER (WHERE is_active) AS discovered,
                     count(*) FILTER (WHERE is_active AND current_bin IS NOT NULL) AS priced,
                     count(*) FILTER (WHERE is_active AND is_tradeable IS NOT FALSE AND current_bin IS NULL) AS no_market,
                     count(*) FILTER (WHERE is_active AND is_tradeable IS FALSE) AS untradeable
-                FROM futgg_market_snapshot
+                FROM {self.snapshot}
                 """
             )
             # Single threshold now (see EXPECTED_PRICE_INTERVAL_MINUTES's
@@ -1348,7 +1377,7 @@ class FutggMarketDataProvider(MarketDataProvider):
             stale_rows = await conn.fetch(
                 f"""
                 SELECT price_tier, count(*) AS stale_count
-                FROM futgg_market_snapshot
+                FROM {self.snapshot}
                 WHERE is_active AND is_tradeable IS NOT FALSE AND current_bin IS NOT NULL
                   AND {age} IS NOT NULL
                   AND EXTRACT(EPOCH FROM (now() - {age})) / 60.0 > $1
@@ -1371,7 +1400,7 @@ class FutggMarketDataProvider(MarketDataProvider):
             # observability query.
             sales_stale_detail = {}
             try:
-                for tier in PRIORITY_TIERS:
+                for tier in (PRIORITY_TIERS if self.platform == "ps5" else ()):
                     threshold = PRIORITY_ENGINE_CONFIG.tier_sales_interval_minutes.get(tier, 240)
                     count = await conn.fetchval(
                         """
@@ -1395,9 +1424,9 @@ class FutggMarketDataProvider(MarketDataProvider):
                 sales_stale_detail = {}
 
             latest_errors = await conn.fetch(
-                """
+                f"""
                 SELECT source_card_id, name, last_price_status
-                FROM futgg_market_snapshot
+                FROM {self.snapshot}
                 WHERE last_price_status IS NOT NULL
                   AND last_price_status NOT IN ('success', 'untradeable')
                 ORDER BY price_updated_at DESC NULLS LAST

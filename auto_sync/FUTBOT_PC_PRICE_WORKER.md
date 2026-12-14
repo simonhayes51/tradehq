@@ -49,3 +49,26 @@ dashboard remain read-only against the price database.
 After applying the migration and deploying the single PriceSync service,
 verify that both tables receive fresh rows with `platform` and `game_year`
 set correctly before enabling PC alerts in a live server.
+
+## TradeHQ web pricing
+
+Deploy the backend with boot migrations enabled or run
+`python scripts/run_migrations.py` from the backend directory against the
+core database. Migration 104 uses the existing 101 PC history table and
+creates the PC market snapshot and separate scanner results. Deploy the
+combined PriceSync worker and frontend with the backend.
+
+The PC scanner starts about a minute after backend startup and refreshes
+before each pass. Check the backend log for `PC scan evaluated=`. The PC
+page shows listing drops separately from verified buying opportunities.
+The latter require recent completed sales tagged `pc` in
+`futgg_sales_history`. The bulk price worker alone supplies listing data.
+Check coverage for the active game year before diagnosing an empty feed.
+
+```sql
+SELECT game_year, platform, count(*) AS completed_sales,
+       max(approximate_sold_at) AS latest_sale
+FROM futgg_sales_history
+WHERE approximate_sold_at >= now() - interval '24 hours'
+GROUP BY game_year, platform;
+```

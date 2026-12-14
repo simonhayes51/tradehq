@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from app.services.game_cycle import active_game_year
 from app.services.bin_valuation_loader import (
     SET_BASED_BATCH_THRESHOLD,
     _HOURLY_VALUATION_LATERAL_QUERY,
@@ -75,7 +76,7 @@ async def test_small_batches_use_lateral_plan():
 
     query, args = conn.calls[0]
     assert query == _HOURLY_VALUATION_LATERAL_QUERY
-    assert args == (ids, 7)
+    assert args == (ids, 7, active_game_year(), "ps5")
 
 
 @pytest.mark.asyncio
@@ -88,7 +89,7 @@ async def test_scanner_sized_batches_use_set_based_plan_and_deduplicate_ids():
 
     query, args = conn.calls[0]
     assert query == _HOURLY_VALUATION_SET_QUERY
-    assert args == (list(range(1, SET_BASED_BATCH_THRESHOLD + 1)), 7)
+    assert args == (list(range(1, SET_BASED_BATCH_THRESHOLD + 1)), 7, active_game_year(), "ps5")
 
 
 @pytest.mark.asyncio
@@ -109,4 +110,15 @@ async def test_rows_are_grouped_by_card_and_prices_are_integral():
     }
     assert len(conn.calls) == 1
     _, args = conn.calls[0]
-    assert args == ([10, 20], 7)
+    assert args == ([10, 20], 7, active_game_year(), "ps5")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1, SET_BASED_BATCH_THRESHOLD])
+async def test_pc_hourly_prices_use_pc_history_and_active_year(size):
+    conn = _Conn()
+    await load_hourly_bin_valuation_observations(_Pool(conn), list(range(size)), platform="pc")
+    query, args = conn.calls[0]
+    assert "FROM futgg_pc_bins" in query
+    assert "bh.game_year = $3 AND bh.platform = $4" in query
+    assert args[-2:] == (active_game_year(), "pc")

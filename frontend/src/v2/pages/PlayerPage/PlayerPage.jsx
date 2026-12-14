@@ -1,3 +1,4 @@
+import { useMarketPlatform } from "../../hooks/useMarketPlatform";
 import { useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { Shield } from "lucide-react";
@@ -10,6 +11,7 @@ import PublicCardPreview from "./PublicCardPreview";
 import { versionLabel } from "../../lib/format";
 
 export default function PlayerPage() {
+  const platform = useMarketPlatform();
   const { cardId } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
@@ -54,7 +56,7 @@ export default function PlayerPage() {
         player_name: current.player.cardName || current.player.name,
         card_id: String(current.cardId),
         version: current.player.version || null,
-        platform: "ps",
+        platform: platform === "pc" ? "pc" : "ps",
         source: current.source === "futgg" ? "futgg" : "futbin",
       });
       setWatchState("saved");

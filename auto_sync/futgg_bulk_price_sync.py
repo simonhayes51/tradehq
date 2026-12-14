@@ -1261,6 +1261,17 @@ async def ingest_once(
                             ],
                             columns=["source_card_id", "lowest_bin", "captured_at", "platform", "game_year"],
                         )
+                    # Unchanged PC prices skip history writes. Confirm only cards
+                    # actually quoted by this feed, independent of console checks.
+                    if platform == "pc" and await conn.fetch(
+                        "SELECT 1 FROM pg_attribute WHERE attrelid = 'futgg_players'::regclass "
+                        "AND attname = 'pc_price_checked_at' AND NOT attisdropped"
+                    ):
+                        await conn.execute(
+                            """UPDATE futgg_players SET pc_price_checked_at = $2
+                               WHERE source_card_id = ANY($1::bigint[]) AND game_year = $3""",
+                            [cid for cid, _ in work["candidates"]], now, GAME_YEAR,
+                        )
                     # TradeHQ's shared freshness/status fields and event
                     # queue continue to describe the console market only.
                     if platform == "ps5":

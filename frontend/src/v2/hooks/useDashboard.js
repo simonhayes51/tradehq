@@ -1,3 +1,4 @@
+import { useMarketPlatform } from "./useMarketPlatform";
 // src/v2/hooks/useDashboard.js
 //
 // Single call backing the terminal-shell Home Dashboard - mirrors
@@ -43,11 +44,12 @@ export function normaliseDashboard(data, currentWatchlist) {
 }
 
 export function useDashboard() {
+  const platform = useMarketPlatform();
   return useQuery({
-    queryKey: ["v2", "dashboard"],
+    queryKey: ["v2", "dashboard", platform],
     queryFn: async () => {
       const [dashboardResponse, currentWatchlist] = await Promise.all([
-        api.get("/api/v2/dashboard"),
+        api.get("/api/v2/dashboard", { params: { platform } }),
         api.get("/api/watchlist", {
           __skipAuthRedirect: true,
           __noRetry: true,
