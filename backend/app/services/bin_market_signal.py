@@ -519,6 +519,7 @@ async def load_bin_observations(
     pool,
     card_ids: Sequence[int],
     *,
+    platform: str = "ps5",
     days: int = OBSERVATION_WINDOW_DAYS,
     limit_per_card: int = MAX_OBSERVATIONS_PER_CARD,
 ) -> Dict[int, List[Tuple[int, datetime]]]:
@@ -528,13 +529,9 @@ async def load_bin_observations(
         return {}
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            _OBSERVATIONS_QUERY, ids, int(days), int(limit_per_card),
-            # Pinned to console, mirroring futgg_market_snapshot (migration
-            # 094/095) - the live product is console-priced; PC capture is
-            # not yet live, so pinning here keeps this consistent rather
-            # than silently picking whichever platform happened to write
-            # last.
-            active_game_year(), "ps5",
+            (_OBSERVATIONS_QUERY.replace("futgg_bin_history", "futgg_pc_bins")
+             if platform == "pc" else _OBSERVATIONS_QUERY),
+            ids, int(days), int(limit_per_card), active_game_year(), platform,
         )
     out: Dict[int, List[Tuple[int, datetime]]] = {}
     for row in rows:

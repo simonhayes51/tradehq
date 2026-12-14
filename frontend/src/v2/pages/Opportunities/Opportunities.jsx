@@ -1,3 +1,4 @@
+import MarketSwitch from "../../components/MarketSwitch";
 // src/v2/pages/Opportunities/Opportunities.jsx
 //
 // FUT.GG migration: wired to GET /api/v2/opportunities (buy/strong_buy
@@ -67,6 +68,7 @@ export default function Opportunities() {
         title="Today's shortlist, no setup needed"
         copy="Recent-price trades only: every price shown here was checked within the last ten minutes. Never chase above Buy max, and always verify the price in-game before buying. Want full control over budget, position, rarity and sort order instead? That's Trade Finder."
       />
+      <MarketSwitch />
 
       <div className="opp-crosslinks">
         <Link className="opp-crosslink" to="/trade-finder">

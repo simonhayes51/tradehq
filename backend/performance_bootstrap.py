@@ -32,13 +32,13 @@ def install_market_batch_singleflight() -> None:
     from app.services.futgg_sales_window import filter_valuation_sales
 
     bin_lock = asyncio.Lock()
-    bin_cache: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    bin_cache: Dict[Tuple[int, str, int], Dict[str, Any]] = {}
 
     async def cached_bin_loader(self, card_ids: List[int]):
         ids = frozenset(int(card_id) for card_id in card_ids)
         if not ids:
             return {}
-        key = (id(self._pool), OBSERVATION_WINDOW_DAYS)
+        key = (id(self._pool), self.platform, OBSERVATION_WINDOW_DAYS)
         now = time.monotonic()
         entry = bin_cache.get(key)
         if entry is not None and now - entry["at"] < CACHE_SECONDS:
@@ -60,6 +60,7 @@ def install_market_batch_singleflight() -> None:
                     self._pool,
                     list(missing),
                     days=OBSERVATION_WINDOW_DAYS,
+                    platform=self.platform,
                 )
                 entry["data"].update(fetched)
                 entry["ids"] = entry["ids"] | missing
@@ -75,7 +76,7 @@ def install_market_batch_singleflight() -> None:
 
     original_sales_loader = market_data_provider.FutggMarketDataProvider.get_sales_by_ids
     sales_lock = asyncio.Lock()
-    sales_cache: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    sales_cache: Dict[Tuple[int, str, int], Dict[str, Any]] = {}
 
     async def cached_sales_loader(
         self,
@@ -85,7 +86,7 @@ def install_market_batch_singleflight() -> None:
         ids = frozenset(int(card_id) for card_id in card_ids)
         if not ids:
             return {}
-        key = (id(self._pool), int(limit_per_card))
+        key = (id(self._pool), self.platform, int(limit_per_card))
         now = time.monotonic()
         entry = sales_cache.get(key)
         if entry is not None and now - entry["at"] < CACHE_SECONDS:

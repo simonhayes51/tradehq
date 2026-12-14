@@ -102,7 +102,7 @@ from app.services.market_data_provider import (
     refresher_loop as futgg_market_snapshot_refresher_loop,
 )
 from app.db import get_core_pool
-from app.services.futgg_scanner import refresher_loop as futgg_scanner_refresher_loop
+from app.services.futgg_scanner import pc_refresher_loop, refresher_loop as futgg_scanner_refresher_loop
 from app.services.futgg_outcome_grader import refresher_loop as futgg_outcome_grader_refresher_loop
 from app.services.priority_recompute import refresher_loop as priority_recompute_refresher_loop
 from app.services.sbc_reward_match import refresher_loop as sbc_reward_match_refresher_loop
@@ -658,6 +658,9 @@ async def lifespan(app: FastAPI):
         # the outcome grader below has nothing to grade and the track record
         # stays empty forever.
         futgg_scan_poll = int(os.getenv("FUTGG_SCAN_INTERVAL_SECONDS", "600"))
+        app.state.pc_scanner_task = asyncio.create_task(
+            pc_refresher_loop(pool, DATABASE_URL, min(futgg_scan_poll, 300))
+        )
         app.state.futgg_scanner_task = asyncio.create_task(
             futgg_scanner_refresher_loop(pool, futgg_scan_poll)
         )
@@ -842,7 +845,7 @@ async def lifespan(app: FastAPI):
         for task_attr in (
             "event_impact_task", "analytics_engine_task", "recommendation_engine_task",
             "ml_feature_pipeline_task", "ml_label_filler_task",
-            "futgg_scanner_task", "futgg_outcome_grader_task",
+            "pc_scanner_task", "futgg_scanner_task", "futgg_outcome_grader_task",
             "discord_reconcile_task", "funnel_retention_task",
             "held_position_refresher_task", "futgg_market_snapshot_task",
             "priority_recompute_task", "futgg_card_image_mirror_task",

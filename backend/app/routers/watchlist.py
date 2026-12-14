@@ -127,7 +127,7 @@ async def list_watch_items(
     # table (different id space entirely), so querying it unconditionally
     # for every row silently returned nothing for FUT.GG entries.
     futbin_ids = [int(it["card_id"]) for it in items if it.get("card_id") is not None and it.get("source") != "futgg"]
-    futgg_ids = [int(it["card_id"]) for it in items if it.get("card_id") is not None and it.get("source") == "futgg"]
+    futgg_ids = [int(it["card_id"]) for it in items if it.get("card_id") is not None and it.get("source") == "futgg" and _plat(it.get("platform")) != "pc"]
 
     # Only touch the legacy table when there is actually a legacy row to
     # enrich, and never let it take the endpoint down.
@@ -183,7 +183,11 @@ async def list_watch_items(
             )
 
     futgg_provider = await _futgg_provider()
+    pc_ids = [int(it["card_id"]) for it in items if it.get("source") == "futgg"
+              and it.get("card_id") is not None and _plat(it.get("platform")) == "pc"]
     futgg_rows = await futgg_provider.get_players_by_ids(futgg_ids)
+    pc_rows = (await FutggMarketDataProvider(await get_core_pool(), "pc").get_players_by_ids(pc_ids)
+               if pc_ids else {})
 
     needs_card = [
         str(cid) for cid, m in meta_map.items()
@@ -204,7 +208,7 @@ async def list_watch_items(
         is_futgg = it.get("source") == "futgg"
 
         if is_futgg:
-            fg = futgg_rows.get(card_id)
+            fg = (pc_rows if _plat(it.get("platform")) == "pc" else futgg_rows).get(card_id)
             # FUT.GG's price already lives on its own tiered refresh
             # schedule (futgg_price_sync.py) - read the live current_bin
             # straight from the snapshot rather than the row's own
@@ -324,12 +328,13 @@ async def add_watch_item(payload: WatchlistCreate, request: Request, wdb = Depen
 
     is_extinct = False
     if source == "futgg":
-        # FUT.GG is console/PC-agnostic (no platform split) - live is
+        # Use the requested market snapshot. The live price is
         # whatever futgg_price_sync.py last captured, not a fresh fetch
         # (that already happens on its own tiered schedule). A card
         # discovered but not yet priced is still a valid watch target;
         # start_price/live_price just start out None until it is.
-        provider = await _futgg_provider()
+        provider = (FutggMarketDataProvider(await get_core_pool(), "pc")
+                    if plat == "pc" else await _futgg_provider())
         row_data = await provider.get_player(int(payload.card_id))
         live_price = row_data.get("current_bin") if row_data else None
         is_extinct = row_data is None or row_data.get("is_tradeable") is False
@@ -409,7 +414,8 @@ async def refresh_watch_item(
         # right now" signal - same rationale as the player-detail page's
         # refresh-on-view bump, so pull the FUT.GG scraper's next pass for
         # this card forward instead of only reading whatever it last had.
-        provider = await _futgg_provider()
+        provider = (FutggMarketDataProvider(await get_core_pool(), "pc")
+                    if _plat(w["platform"]) == "pc" else await _futgg_provider())
         try:
             await provider.bump_price_priority(int(w["card_id"]))
         except Exception:

@@ -1,3 +1,5 @@
+import { useMarketPlatform } from "../../hooks/useMarketPlatform";
+import MarketSwitch from "../../components/MarketSwitch";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { ArrowRight, Bell, ChevronRight, Lock, Search, Star, Target, X, Zap } from "lucide-react";
@@ -112,6 +114,7 @@ const MOBILE_SECTIONS=[
 ];
 
 export default function HomeDashboard(){
+  const platform = useMarketPlatform();
   const {isAuthenticated,isLoading:authLoading}=useAuth();
   // Home is the trading app, not the marketing site - a signed-out
   // visitor lands here only via a stale bookmark/redirect (the real
@@ -147,6 +150,10 @@ export default function HomeDashboard(){
   // /api/v2/dashboard's copy can be up to a cache-window stale.
   const [panelUnread,setPanelUnread]=useState(null);
   const [selected,setSelected]=useState(null);
+  useEffect(() => {
+    setSelected(null);
+    setWatchStates({});
+  }, [platform]);
   const strategyQuery=useStrategyFinder(strategy);
   // FUT.GG migration: /api/v2/dashboard itself is still legacy FUTBIN-
   // backed (a bigger, riskier change than wiring the frontend to a new
@@ -250,7 +257,7 @@ export default function HomeDashboard(){
   // somehow were, Home silently jumping the viewport on load is not
   // behaviour worth keeping.
 
-  async function watchItem(item){const id=String(item?.cardId||"");if(!item||watchStates[id]==="saving"||watchStates[id]==="saved")return;setWatchStates(current=>({...current,[id]:"saving"}));try{await addWatch({player_name:nameOf(item.player),card_id:id,version:item.player?.version??null,platform:"ps",source:item.source==="futgg"?"futgg":"futbin"});setWatchStates(current=>({...current,[id]:"saved"}))}catch(error){if(error?.response?.status===401)navigate(`/signup?from=${encodeURIComponent(pathname)}`);else if(error?.response?.status===409)setWatchStates(current=>({...current,[id]:"saved"}));else setWatchStates(current=>({...current,[id]:"error"}))}}
+  async function watchItem(item){const id=String(item?.cardId||"");if(!item||watchStates[id]==="saving"||watchStates[id]==="saved")return;setWatchStates(current=>({...current,[id]:"saving"}));try{await addWatch({player_name:nameOf(item.player),card_id:id,version:item.player?.version??null,platform:platform==="pc"?"pc":"ps",source:item.source==="futgg"?"futgg":"futbin"});setWatchStates(current=>({...current,[id]:"saved"}))}catch(error){if(error?.response?.status===401)navigate(`/signup?from=${encodeURIComponent(pathname)}`);else if(error?.response?.status===409)setWatchStates(current=>({...current,[id]:"saved"}));else setWatchStates(current=>({...current,[id]:"error"}))}}
 
   if(!authLoading&&!isAuthenticated&&!isPublicHost()){
     // Redirect is already in flight (the effect above) - render nothing
@@ -320,7 +327,26 @@ export default function HomeDashboard(){
           <NotificationsPanel open={alertsOpen} onClose={()=>setAlertsOpen(false)} onUnreadCount={setPanelUnread} rules={dashboard.alertRules||[]}/>
         </div>
       </header>
+      <MarketSwitch />
+      {futggOppsQuery.isError || dashboardQuery.isError ? (
+        <p role="alert">Couldn’t load the full {platform === "pc" ? "PC" : "Console"} market. Please try again.</p>
+      ) : null}
       <Ticker items={futggItems} events={dashboard.latestMarketEvents}/>
+      {platform === "pc" && dashboard.priceDrops?.length > 0 && (
+        <section className="pc-drops" aria-label="PC price drops">
+          <h2>PC price drops</h2>
+          <p>Lowest listings down at least 5% from around an hour ago. Check completed sales before buying.</p>
+          <div>
+            {dashboard.priceDrops.map(card => (
+              <Link key={card.source_card_id} to={`/players/${card.source_card_id}`} state={{from:"home"}}>
+                <strong>{card.rating} {card.name}</strong>
+                <small>{card.rarity?.replaceAll("_", " ")}</small>
+                <span><CoinValue value={card.current_bin} /> <b>−{card.drop_pct}%</b></span>
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
       {isMobile?<nav className="mobile-section-tabs" aria-label="Dashboard sections">{MOBILE_SECTIONS.map(([key,label])=><button key={key} type="button" role="tab" aria-selected={mobileSection===key} className={mobileSection===key?"active":""} onClick={()=>setMobileSection(key)}>{label}</button>)}</nav>:null}
 
       {showOverview?<>

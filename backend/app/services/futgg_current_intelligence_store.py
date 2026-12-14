@@ -166,6 +166,14 @@ def _transition_args(old: Any, snapshot: dict[str, Any], ci: CardIntelligence):
     )
 
 
+async def upsert_pc(pool, pairs) -> int:
+    """PC has its own state. Console transitions and outcome grading stay untouched."""
+    query = _UPSERT.replace("futgg_current_intelligence", "futgg_pc_current_intelligence")
+    async with pool.acquire() as conn:
+        await conn.executemany(query, [_args(row, ci) for row, ci in pairs])
+    return len(pairs)
+
+
 async def upsert_many(pool, pairs: Sequence[tuple[dict[str, Any], CardIntelligence]]) -> int:
     """Replace current state, then best-effort record genuine state changes.
 

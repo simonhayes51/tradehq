@@ -1,3 +1,4 @@
+import MarketSwitch from "../../components/MarketSwitch";
 // src/v2/pages/TradeFinder/TradeFinder.jsx
 //
 // FUT.GG migration: switched from the legacy FUTBIN-backed
@@ -104,6 +105,7 @@ export default function TradeFinder() {
 
   return <main className="v2-destination trade-finder-page">
     <PageHead eyebrow="TRADE FINDER" title="Search every trade, your way" copy="Set your budget, minimum return, risk, position, rarity and sort order — every current live-priced trade is in scope here, not just the pre-filtered buy signals. Just want today's top picks with no setup? Try Opportunities." />
+      <MarketSwitch />
 
     <Link className="opp-crosslink" to="/opportunities">
       <TrendingUp size={15} /> Just want the shortlist? Open Opportunities <ArrowRight size={14} />

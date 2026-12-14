@@ -1,3 +1,4 @@
+import { useMarketPlatform } from "./useMarketPlatform";
 // src/v2/hooks/useFutggMarket.js
 //
 // FUT.GG migration (see the FUTBIN -> FUT.GG migration plan): hooks for
@@ -43,7 +44,8 @@ function cleanParams(params = {}) {
 
 // GET /api/v2/players - paginated FUT.GG-backed card search/browse.
 export function useFutggPlayers(params = {}, { enabled = true } = {}) {
-  const clean = cleanParams(params);
+  const platform = useMarketPlatform();
+  const clean = cleanParams({ ...params, platform });
   return useQuery({
     queryKey: ["v2", "futgg", "players", clean],
     queryFn: async ({ signal }) =>
@@ -56,10 +58,11 @@ export function useFutggPlayers(params = {}, { enabled = true } = {}) {
 
 // GET /api/v2/players/{card_id} - full FUT.GG detail for one card.
 export function useFutggPlayer(cardId) {
+  const platform = useMarketPlatform();
   return useQuery({
-    queryKey: ["v2", "futgg", "player", cardId],
+    queryKey: ["v2", "futgg", "player", cardId, platform],
     queryFn: async ({ signal }) =>
-      (await api.get(`/api/v2/players/${cardId}`, { signal, ...DETAIL_REQUEST_OPTS })).data,
+      (await api.get(`/api/v2/players/${cardId}`, { signal, params: { platform }, ...DETAIL_REQUEST_OPTS })).data,
     enabled: !!cardId,
     retry: false,
     staleTime: 30_000,
@@ -68,10 +71,11 @@ export function useFutggPlayer(cardId) {
 
 // GET /api/v2/players/{card_id}/prices - BIN history for the chart.
 export function useFutggPlayerPrices(cardId) {
+  const platform = useMarketPlatform();
   return useQuery({
-    queryKey: ["v2", "futgg", "player", cardId, "prices"],
+    queryKey: ["v2", "futgg", "player", cardId, "prices", platform],
     queryFn: async ({ signal }) =>
-      (await api.get(`/api/v2/players/${cardId}/prices`, { signal, ...REQUEST_OPTS })).data,
+      (await api.get(`/api/v2/players/${cardId}/prices`, { signal, params: { platform }, ...REQUEST_OPTS })).data,
     enabled: !!cardId,
     retry: false,
     staleTime: 30_000,
@@ -91,11 +95,12 @@ export function useFutggPlayerPrices(cardId) {
 // the identical picture and the toggle looked dead. Each range is now its
 // own server query over its own window.
 export function useFutggPlayerSales(cardId, days = 14) {
+  const platform = useMarketPlatform();
   return useQuery({
-    queryKey: ["v2", "futgg", "player", cardId, "sales", days],
+    queryKey: ["v2", "futgg", "player", cardId, "sales", days, platform],
     queryFn: async ({ signal }) =>
       (await api.get(`/api/v2/players/${cardId}/sales`, {
-        signal, params: { days }, ...REQUEST_OPTS,
+        signal, params: { days, platform }, ...REQUEST_OPTS,
       })).data,
     enabled: !!cardId,
     retry: false,
@@ -105,7 +110,8 @@ export function useFutggPlayerSales(cardId, days = 14) {
 
 // GET /api/v2/opportunities - pre-filtered buy/strong_buy signal feed.
 export function useFutggOpportunities(params = {}) {
-  const clean = cleanParams(params);
+  const platform = useMarketPlatform();
+  const clean = cleanParams({ ...params, platform });
   return useQuery({
     queryKey: ["v2", "futgg", "opportunities", clean],
     queryFn: async ({ signal }) =>
@@ -123,10 +129,11 @@ export function useFutggOpportunities(params = {}) {
 // useFutggOpportunities() for a signed-out visitor instead of this, that
 // endpoint returns full buy/sell targets and profit to anyone.
 export function useFutggOpportunityPreview() {
+  const platform = useMarketPlatform();
   return useQuery({
-    queryKey: ["v2", "futgg", "opportunities", "preview"],
+    queryKey: ["v2", "futgg", "opportunities", "preview", platform],
     queryFn: async ({ signal }) =>
-      (await api.get("/api/v2/opportunities/preview", { signal, ...SCAN_REQUEST_OPTS })).data,
+      (await api.get("/api/v2/opportunities/preview", { signal, params: { platform }, ...SCAN_REQUEST_OPTS })).data,
     retry: false,
     staleTime: SCAN_STALE_TIME_MS,
     refetchOnWindowFocus: false,
@@ -135,7 +142,8 @@ export function useFutggOpportunityPreview() {
 
 // GET /api/v2/trade-finder - broader filter/sort set than /opportunities.
 export function useFutggTradeFinder(params = {}) {
-  const clean = cleanParams(params);
+  const platform = useMarketPlatform();
+  const clean = cleanParams({ ...params, platform });
   return useQuery({
     queryKey: ["v2", "futgg", "trade-finder", clean],
     queryFn: async ({ signal }) =>
@@ -154,10 +162,11 @@ export function useFutggTradeFinder(params = {}) {
 // docstring for why (a cheap card could clear "Big profit" with no real
 // coin floor when the frontend owned the params).
 export function useStrategyFinder(strategy, { enabled = true } = {}) {
+  const platform = useMarketPlatform();
   return useQuery({
-    queryKey: ["v2", "futgg", "trade-finder", "strategy", strategy],
+    queryKey: ["v2", "futgg", "trade-finder", "strategy", strategy, platform],
     queryFn: async ({ signal }) =>
-      (await api.get(`/api/v2/trade-finder/strategy/${strategy}`, { signal, ...SCAN_REQUEST_OPTS })).data,
+      (await api.get(`/api/v2/trade-finder/strategy/${strategy}`, { signal, params: { platform }, ...SCAN_REQUEST_OPTS })).data,
     enabled: enabled && !!strategy,
     retry: false,
     staleTime: SCAN_STALE_TIME_MS,
@@ -168,10 +177,11 @@ export function useStrategyFinder(strategy, { enabled = true } = {}) {
 // GET /api/v2/market/freshness - overall FUT.GG pipeline health, used by
 // MarketFreshness.jsx when no per-card price_age_seconds is available.
 export function useFutggMarketFreshness() {
+  const platform = useMarketPlatform();
   return useQuery({
-    queryKey: ["v2", "futgg", "market", "freshness"],
+    queryKey: ["v2", "futgg", "market", "freshness", platform],
     queryFn: async ({ signal }) =>
-      (await api.get("/api/v2/market/freshness", { signal, ...REQUEST_OPTS })).data,
+      (await api.get("/api/v2/market/freshness", { signal, params: { platform }, ...REQUEST_OPTS })).data,
     retry: false,
     staleTime: 60_000,
     refetchInterval: 60_000,

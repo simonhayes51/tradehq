@@ -22,6 +22,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Dict, List, Sequence, Tuple
 
+from app.services.game_cycle import active_game_year
+
 OBSERVATION_WINDOW_DAYS = 7
 SET_BASED_BATCH_THRESHOLD = 128
 
@@ -37,7 +39,7 @@ _HOURLY_VALUATION_LATERAL_QUERY = """
         FROM futgg_bin_history bh
         WHERE bh.source_card_id = ids.card_id
           AND bh.captured_at >= now() - make_interval(days => $2)
-          AND bh.lowest_bin > 0
+          AND bh.lowest_bin > 0 AND bh.game_year = $3 AND bh.platform = $4
         GROUP BY date_trunc('hour', bh.captured_at)
         ORDER BY date_trunc('hour', bh.captured_at) DESC
     ) h
@@ -55,7 +57,7 @@ _HOURLY_VALUATION_SET_QUERY = """
     FROM futgg_bin_history bh
     WHERE bh.source_card_id = ANY($1::bigint[])
       AND bh.captured_at >= now() - make_interval(days => $2)
-      AND bh.lowest_bin > 0
+      AND bh.lowest_bin > 0 AND bh.game_year = $3 AND bh.platform = $4
     GROUP BY bh.source_card_id, date_trunc('hour', bh.captured_at)
     ORDER BY bh.source_card_id, date_trunc('hour', bh.captured_at) DESC
 """
@@ -65,6 +67,7 @@ async def load_hourly_bin_valuation_observations(
     pool,
     card_ids: Sequence[int],
     *,
+    platform: str = "ps5",
     days: int = OBSERVATION_WINDOW_DAYS,
 ) -> Dict[int, List[Tuple[int, datetime]]]:
     """Return hourly median BIN observations keyed by card id.
@@ -82,8 +85,10 @@ async def load_hourly_bin_valuation_observations(
         if len(ids) >= SET_BASED_BATCH_THRESHOLD
         else _HOURLY_VALUATION_LATERAL_QUERY
     )
+    if platform == "pc":
+        query = query.replace("futgg_bin_history", "futgg_pc_bins")
     async with pool.acquire() as conn:
-        rows = await conn.fetch(query, ids, max(1, int(days)))
+        rows = await conn.fetch(query, ids, max(1, int(days)), active_game_year(), platform)
 
     out: Dict[int, List[Tuple[int, datetime]]] = {}
     for row in rows:

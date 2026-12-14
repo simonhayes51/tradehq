@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Literal, Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Request
 
@@ -615,6 +615,7 @@ def _filter_meaningful_profit(scored: List[Any]) -> List[Any]:
 async def get_dashboard(
     request: Request,
     viewer: Viewer = Depends(get_viewer),
+    platform: Literal["console", "pc"] = "console",
 ) -> Dict[str, Any]:
     player_pool = await get_player_pool()
     core_pool = await get_core_pool()
@@ -649,7 +650,17 @@ async def get_dashboard(
     # in a FUT.GG-only deployment ever populates) - every query below
     # was unconditionally raising "relation fair_value_mv does not
     # exist", not just returning empty rows.
-    core_pool_provider = FutggMarketDataProvider(core_pool)
+    # The deployed dashboard cache is backed by console-only state.
+    if platform == "pc":
+        from app.services.persisted_market_helpers import (
+            persisted_segmented_candidates as candidates,
+            persisted_score_and_filter as score,
+            persisted_sales_for_rows as sales_for_rows,
+        )
+        core_pool_provider = FutggMarketDataProvider(core_pool, "pc")
+    else:
+        candidates, score, sales_for_rows = _segmented_candidates, _score_and_filter, _sales_for_rows
+        core_pool_provider = FutggMarketDataProvider(core_pool)
     # Segmented candidate union (see futgg_market._segmented_candidates),
     # not a single `ORDER BY sales_count DESC LIMIT 500` scan - that scan
     # structurally excluded any card outside the 500 most-traded-by-count
@@ -657,8 +668,8 @@ async def get_dashboard(
     # /players/{id} (a direct fetch) could still evaluate the same card to
     # STRONG BUY. Same evaluate_card(), same gates - only a larger, fairer
     # candidate pool feeding this same Python scoring pass.
-    candidate_rows = await _segmented_candidates(core_pool_provider)
-    sales_by_card = await _sales_for_rows(core_pool_provider, candidate_rows)
+    candidate_rows = await candidates(core_pool_provider)
+    sales_by_card = await sales_for_rows(core_pool_provider, candidate_rows)
 
     # Home's actionable cards obey the same launch-safe freshness rule as
     # /opportunities. Keep the full population for market regime/recent
@@ -679,7 +690,7 @@ async def get_dashboard(
     # one), which is what made Home's Top Card look random with no
     # underlying data change - not a random pick, an unstable sort.
     buy_scored = _filter_meaningful_profit(
-        await _score_and_filter(opportunity_rows, signals={"strong_buy", "buy"}, sales_by_card=sales_by_card)
+        await score(opportunity_rows, signals={"strong_buy", "buy"}, sales_by_card=sales_by_card)
     )
     buy_scored.sort(
         key=lambda pair: (
@@ -689,7 +700,7 @@ async def get_dashboard(
         )
     )
 
-    avoid_scored = await _score_and_filter(candidate_rows, signals={"avoid"}, sales_by_card=sales_by_card)
+    avoid_scored = await score(candidate_rows, signals={"avoid"}, sales_by_card=sales_by_card)
     avoid_scored.sort(
         key=lambda pair: (
             -(pair[0].get("snapshot_computed_at") or datetime.min.replace(tzinfo=timezone.utc)).timestamp(),
@@ -704,7 +715,7 @@ async def get_dashboard(
     # closest honest analog is "most recently refreshed candidates",
     # regardless of signal, ordered by when their snapshot was computed.
     recent_scored = sorted(
-        await _score_and_filter(candidate_rows, sales_by_card=sales_by_card),
+        await score(candidate_rows, sales_by_card=sales_by_card),
         key=lambda pair: (
             -(pair[0].get("snapshot_computed_at") or datetime.min.replace(tzinfo=timezone.utc)).timestamp(),
             int(pair[0]["source_card_id"]),
@@ -751,7 +762,7 @@ async def get_dashboard(
         if viewer.is_free:
             try:
                 unlocked_ids = await resolve_pick_ids(
-                    lambda: free_pick_candidates(FutggMarketDataProvider(core_pool)),
+                    lambda: free_pick_candidates(core_pool_provider),
                     pool=core_pool,
                 )
             except Exception:
@@ -987,6 +998,9 @@ async def get_dashboard(
     ]
 
     return {
+        "platform": platform,
+        "priceDrops": (await core_pool_provider.pc_price_drops()
+                       if platform == "pc" and viewer.is_authenticated else []),
         "marketRegime": market_regime,
         "todaysOpportunities": todays_opportunities,
         "highConfidenceInvestments": high_confidence,
@@ -999,7 +1013,7 @@ async def get_dashboard(
         "unreadAlertCount": unread_alert_count,
         "nextPromo": next_promo,
         "latestMarketEvents": latest_market_events,
-        "latestSbcImpact": latest_sbc_impact,
+        "latestSbcImpact": latest_sbc_impact if platform == "console" else [],
         # What the UI needs to explain the allowance honestly: when the
         # next picks land (18:00 Europe/London, DST-correct) and whether
         # today produced fewer than the allowance. Absent for Elite.

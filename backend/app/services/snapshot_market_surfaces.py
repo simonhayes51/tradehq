@@ -175,5 +175,12 @@ def _to_pair(record: Any) -> Tuple[Dict[str, Any], CardIntelligence]:
 async def load_market_surface_pairs(provider, *, max_age_minutes: int = DEFAULT_MAX_AGE_MINUTES):
     """Return exact-BIN, unexpired current-intelligence pairs for list surfaces."""
     async with provider._pool.acquire() as conn:
-        records = await conn.fetch(_QUERY, max(1, int(max_age_minutes)))
+        if getattr(provider, "platform", "ps5") == "pc":
+            from app.services.game_cycle import active_game_year
+            query = _QUERY.replace("futgg_current_intelligence", "futgg_pc_current_intelligence")
+            query = query.replace("futgg_market_snapshot", "futgg_pc_market_snapshot")
+            records = await conn.fetch(query + " AND m.game_year = $2",
+                                       max(1, int(max_age_minutes)), active_game_year())
+        else:
+            records = await conn.fetch(_QUERY, max(1, int(max_age_minutes)))
     return [_to_pair(record) for record in records]

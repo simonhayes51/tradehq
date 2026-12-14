@@ -43,7 +43,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Literal, Any, Dict, List, Optional, Tuple
 
 import asyncpg
 
@@ -213,6 +213,9 @@ async def _segmented_candidates(provider: "FutggMarketDataProvider") -> List[Dic
     switched over to it. No engine/threshold logic changes here - same
     evaluate_card(), same gates, only a larger and fairer candidate pool.
     """
+    if getattr(provider, "platform", "ps5") == "pc":
+        from app.services.snapshot_market_surfaces import load_market_surface_pairs
+        return [dict(row, _pc_intelligence=ci) for row, ci in await load_market_surface_pairs(provider)]
     global _segmented_candidates_cache, _segmented_candidates_cached_at
 
     now = time.monotonic()
@@ -309,14 +312,14 @@ def _apply_filters_in_python(rows: List[Dict[str, Any]], f: "PlayerFilters") -> 
     return out
 
 
-async def get_provider() -> FutggMarketDataProvider:
+async def get_provider(platform: Literal["console", "pc"] = "console") -> FutggMarketDataProvider:
     """FastAPI dependency - lazily creates (and caches, via
     app.db.get_core_pool()'s own module-level cache) the shared asyncpg
     pool keyed off DATABASE_URL. A plain Depends rather than a module-
     level singleton so tests can override it with a fake provider via
     app.dependency_overrides[get_provider], with no real DB involved."""
     pool = await get_core_pool()
-    return FutggMarketDataProvider(pool)
+    return FutggMarketDataProvider(pool, "pc" if platform == "pc" else "ps5")
 
 
 ProviderDep = Depends(get_provider)
@@ -580,7 +583,16 @@ async def list_players(
     # Python first (see CANDIDATE_SCAN_LIMIT), so pagination happens
     # after scoring+filtering rather than pushing LIMIT/OFFSET into SQL.
     rows = await provider.search_players(filters, limit=CANDIDATE_SCAN_LIMIT, offset=0, order_by=CANDIDATE_SCAN_ORDER_BY)
-    scored = await _score_and_filter(
+    score = _score_and_filter
+    if getattr(provider, "platform", "ps5") == "pc":
+        from app.services.persisted_market_helpers import (
+            persisted_segmented_candidates, persisted_score_and_filter,
+        )
+        allowed = {row["source_card_id"] for row in rows}
+        rows = [row for row in await persisted_segmented_candidates(provider)
+                if row["source_card_id"] in allowed]
+        score = persisted_score_and_filter
+    scored = await score(
         rows, risk=risk, min_expected_profit=min_expected_profit,
         min_roi=min_roi, min_confidence=min_confidence, min_liquidity=min_liquidity,
         bin_by_card=await _bin_observations_for_rows(provider, rows),
@@ -630,6 +642,8 @@ async def _sales_for_rows(provider, rows: List[Dict[str, Any]]) -> Dict[int, Lis
     fetch fails, evaluation continues with no trend data, which caps
     signals rather than silently restoring the old behaviour.
     """
+    if getattr(provider, "platform", "ps5") == "pc":
+        return {}
     global _sales_by_card_cache, _sales_by_card_cache_ids, _sales_by_card_cached_at
     card_ids = frozenset(int(r["source_card_id"]) for r in rows)
     now = time.monotonic()
@@ -656,6 +670,8 @@ async def _bin_observations_for_rows(provider, rows: List[Dict[str, Any]]) -> Di
     same best-effort contract: a failed batch fetch degrades to "no BIN
     fallback available this pass", never to a broken request. Also
     mirrors its short-lived cache, same reasoning."""
+    if getattr(provider, "platform", "ps5") == "pc":
+        return {}
     global _bin_by_card_cache, _bin_by_card_cache_ids, _bin_by_card_cached_at
     card_ids = frozenset(int(r["source_card_id"]) for r in rows)
     now = time.monotonic()
@@ -748,6 +764,8 @@ _score_and_filter_lock = asyncio.Lock()
 def _cached_evaluate_card(row, *, sales, bin_observations):
     card_id = int(row["source_card_id"])
     now = time.monotonic()
+    if "_pc_intelligence" in row:
+        return row["_pc_intelligence"]
     cached = _evaluate_card_cache.get(card_id)
     if cached is not None and (now - cached[0]) < _EVALUATE_CARD_CACHE_SECONDS:
         return cached[1]
