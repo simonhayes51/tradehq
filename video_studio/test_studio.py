@@ -93,7 +93,15 @@ class StudioTests(unittest.TestCase):
             response=client.post('/preview',auth=auth,data={'token':token,'card_id':str(card['source_card_id']),'platform':'pc','format':'short'},follow_redirects=True)
             self.assertEqual(response.status_code,200)
             self.assertIn(b'Card artwork verified',response.data)
-            url=re.search(rb'<img src="(/preview/[^"]+\.jpg)"',response.data).group(1).decode()
+            import base64
+            from io import BytesIO
+            images=re.findall(rb'src="data:image/jpeg;base64,([^"]+)"',response.data)
+            self.assertEqual(len(images),4)
+            for encoded in images:
+                with Image.open(BytesIO(base64.b64decode(encoded))) as preview:
+                    self.assertEqual(preview.size,(540,960))
+            pid=re.search(rb'name=preview_id value="([^"]+)"',response.data).group(1).decode()
+            url=f'/preview/{pid}/0.jpg'
             self.assertEqual(client.get(url,auth=auth).content_type,'image/jpeg')
             self.assertEqual(client.get(url).status_code,401)
             preview_id=re.search(rb'name=preview_id value="([^"]+)"',response.data).group(1).decode()
