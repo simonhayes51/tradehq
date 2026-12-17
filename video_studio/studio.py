@@ -277,6 +277,115 @@ def plan(card, platform, format_name):
     result.append(scene('outro','BUY OR WAIT?', ('Would you pay that, or put the coins into the rest of your team?' if price else 'Would this card get into your starting eleven?')))
     return result
 
+TOPICS = {
+    'risers': ('Market risers', 'Three cards climbing in price'),
+    'fallers': ('Market fallers', 'Three cards getting cheaper'),
+    'profits': ('Recent trade results', 'Tracked entries and exits after tax'),
+    'volume': ('Most traded', 'Cards with the most captured sales'),
+    'budget': ('Budget watch', 'Popular cards under 50,000 coins'),
+    'promo': ('Promo watch', 'Recently tracked special cards'),
+}
+
+def topic_rows(topic, platform):
+    if topic not in TOPICS or platform not in ('ps5','pc'):
+        raise ValueError('Invalid video category')
+    table = 'futbot_pc_bin_history' if platform == 'pc' else 'futgg_bin_history'
+    if topic in ('risers','fallers'):
+        order = 'metric DESC' if topic=='risers' else 'metric ASC'
+        direction = '> 0' if topic=='risers' else '< 0'
+        sql = f"""
+        WITH daily AS (
+          SELECT source_card_id, (captured_at AT TIME ZONE 'UTC')::date AS day,
+                 percentile_cont(0.5) WITHIN GROUP (ORDER BY lowest_bin) AS price
+          FROM {table} WHERE game_year=%s AND platform=%s AND lowest_bin>0
+            AND captured_at >= now()-interval '48 hours'
+          GROUP BY 1,2 HAVING count(*)>=3
+        ), changes AS (
+          SELECT source_card_id, (array_agg(price ORDER BY day))[1] AS before,
+                 (array_agg(price ORDER BY day DESC))[1] AS price
+          FROM daily GROUP BY 1 HAVING count(*)>=2 AND max(day)=(now() AT TIME ZONE 'UTC')::date
+        )
+        SELECT p.source_card_id, p.name, p.rating, c.price, c.before,
+               100*(c.price/c.before-1) AS metric
+        FROM changes c JOIN futgg_players p USING(source_card_id)
+        WHERE p.game_year=%s AND p.is_active AND p.name IS NOT NULL AND c.before>=1000
+          AND 100*(c.price/c.before-1) {direction}
+        ORDER BY {order} LIMIT 12"""
+        args=(YEAR,platform,YEAR)
+    elif topic=='profits':
+        if platform!='ps5': raise ValueError('Tracked recommendation outcomes are Console-only; choose Console for this category.')
+        sql="""SELECT p.source_card_id,p.name,p.rating,o.entry_price AS before,
+               o.realised_sell_price AS price,o.net_profit_after_tax AS metric
+        FROM futgg_recommendation_outcomes o JOIN futgg_players p USING(source_card_id)
+        WHERE p.game_year=%s AND o.graded_at>=now()-interval '7 days'
+          AND o.entry_achieved AND o.exit_achieved AND o.net_profit_after_tax>0
+          AND o.entry_price>0 AND o.realised_sell_price>0 AND p.name IS NOT NULL
+        ORDER BY o.graded_at DESC LIMIT 30"""
+        args=(YEAR,)
+    elif topic in ('volume','budget'):
+        cap='AND h.sold_price<=50000' if topic=='budget' else ''
+        sql=f"""SELECT p.source_card_id,p.name,p.rating,count(*) AS metric,
+          percentile_cont(0.5) WITHIN GROUP (ORDER BY h.sold_price) AS price
+        FROM futgg_sales_history h JOIN futgg_players p USING(source_card_id)
+        WHERE h.game_year=%s AND h.platform=%s AND p.game_year=%s
+          AND h.approximate_sold_at>=now()-interval '24 hours' AND h.sold_price>0
+          AND p.name IS NOT NULL {cap}
+        GROUP BY p.source_card_id,p.name,p.rating ORDER BY metric DESC LIMIT 12"""
+        args=(YEAR,platform,YEAR)
+    else:
+        sql="""SELECT source_card_id,name,rating,coalesce(released_at,first_seen_at) AS tracked
+        FROM futgg_players WHERE game_year=%s AND is_active AND name IS NOT NULL
+          AND rating>=80 AND lower(coalesce(rarity,'')) NOT IN ('rare','common','gold rare','gold common','')
+          AND coalesce(released_at,first_seen_at)>=now()-interval '7 days'
+          AND (released_at IS NULL OR released_at<=now())
+        ORDER BY coalesce(released_at,first_seen_at) DESC,rating DESC LIMIT 12"""
+        args=(YEAR,)
+    with db_connect() as db:
+        return db.execute(sql,args).fetchall()
+
+def topic_plan(topic, platform, fmt):
+    selected=[]; seen=set()
+    for row in topic_rows(topic,platform):
+        if row['source_card_id'] in seen: continue
+        seen.add(row['source_card_id'])
+        matches=cards(card_id=row['source_card_id'])
+        if not matches: continue
+        try: art,url=card_art(matches[0])
+        except Exception: continue
+        selected.append((row,matches[0],art))
+        if len(selected)==(5 if fmt=='long' else 3): break
+    if len(selected)<2: raise ValueError('Not enough qualifying cards with artwork for this category.')
+    title=TOPICS[topic][0]
+    label='PC' if platform=='pc' else 'console'
+    intro={'risers':f'Prices are climbing on {label}. Here are a few cards worth keeping an eye on.',
+           'fallers':f'Looking for a cheaper pickup on {label}? These cards have dropped in our recent price samples.',
+           'profits':'Here are some recent tracked trade results, with the five percent market tax already taken off.',
+           'volume':f'Which cards are changing hands? Here are some of the busiest in our {label} sales sample.',
+           'budget':f'Working with fifty thousand coins? Here are some popular cards from our recent {label} sales sample.',
+           'promo':'Here are some special cards we have recently picked up in the tracker.'}[topic]
+    result=[scene('topic_intro',title,intro)]
+    for row,card,art in selected:
+        name=card['name']; price=spoken_price(row['price']) if row.get('price') else ''
+        if topic in ('risers','fallers'):
+            metric=f"{float(row['metric']):+.1f}%"; detail=f"{number(row['before'])} → {number(row['price'])} coins"
+            line=f"{name}, {'up' if row['metric']>0 else 'down'} around {abs(float(row['metric'])):.0f} percent to {price} coins."
+        elif topic=='profits':
+            metric='+'+number(row['metric']); detail='COINS AFTER TAX'
+            line=f"{name}: tracked entry at {spoken_price(row['before'])}, exit at {price}. That's {spoken_price(row['metric'])} coins after tax."
+        elif topic in ('volume','budget'):
+            metric=number(row['metric'])+' SALES'; detail=number(row['price'])+' COIN MEDIAN'
+            line=f"{name}, around {price} coins, with {row['metric']} sales captured in the last day."
+        else:
+            metric=str(card['rating'])+' RATED'; detail=card.get('rarity') or 'SPECIAL CARD'
+            line=f"{name}, {card['rating']} rated. One of the special cards we've recently tracked."
+        if fmt=='long':
+            line += {'risers':' That is a change in sampled asking prices, not a guaranteed sale.','fallers':' Check the current listings before jumping in; a drop can keep going.','profits':' This is a tracked recommendation outcome, not a claim that we personally made the trade.','volume':' That is the captured sample, not the total number of sales on the market.','budget':' Check the current price and whether the card fits your team before buying.','promo':' The tracking date is not necessarily the release date.'}[topic]
+        result.append(scene('topic_card',title,line,topic_name=name,metric=metric,detail=detail,topic_art=art))
+    result.append(scene('topic_intro','YOUR CALL','Which one are you keeping an eye on? Let us know in the comments.'))
+    if fmt=='long' and sum(len(x['narration'].split()) for x in result)<145:
+        raise ValueError('Not enough qualifying data for a long video. Try short format.')
+    return title,result
+
 def custom_plan(title, subtitle, script):
     sentences = re.split(r'(?<=[.!?])\s+', script.strip())
     groups, current = [], ''
@@ -376,7 +485,12 @@ def frame(s, card, art, logo, platform, index, total, phase=1.0):
     d.rectangle((65,177,65+850*(index+1)/total,183),fill=ACCENT)
     text_at(d,(66,218),s['headline'].upper(),55,ACCENT,850)
     kind=s['kind']; name=card['name'] if card else s['headline']
-    if kind in ('hero','outro','missing'):
+    if kind=='topic_card':
+        text_at(d,(65,320),s['topic_name'],76,'white',850)
+        paste_art(im,s['topic_art'],(490,800+int((1-phase)*45)),(680,740))
+        text_at(d,(490,1220),s['metric'],105,ACCENT,850,'mm')
+        text_at(d,(490,1340),s['detail'],40,MUTED,850,'mm')
+    elif kind in ('hero','outro','missing'):
         text_at(d,(64,310),name,91,'white',850)
         if card:
             promo=card.get('squad') or card.get('rarity') or 'ULTIMATE TEAM'
@@ -551,7 +665,7 @@ PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8><meta name=view
 <button type=submit>Render {{'61+ second' if preview.format=='long' else 'short'}} video</button></form>
 {% else %}
 <form class="panel controls" method=get><div><label for=q>Search cards</label><input id=q name=q value="{{q}}" placeholder="Player or promo"></div><div><label for=market>Market</label><select id=market name=platform><option value=ps5 {{'selected' if platform=='ps5'}}>Console</option><option value=pc {{'selected' if platform=='pc'}}>PC</option></select></div><div><label for=format>Video length</label><select id=format name=format><option value=short {{'selected' if format=='short'}}>Short (typically 15–45s)</option><option value=long {{'selected' if format=='long'}}>Long (61+s)</option></select></div><button>Search / apply</button></form>
-<h2>Card library</h2>
+<h2>Video ideas</h2><div class=grid>{% for key,topic in topics.items() %}<article><h3>{{topic[0]}}</h3><p class=muted>{{topic[1]}}</p><form method=post action="{{url_for('preview_submit')}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=platform value="{{platform}}"><input type=hidden name=format value="{{format}}"><input type=hidden name=topic value="{{key}}"><button>Generate preview</button></form></article>{% endfor %}</div><h2>Card library</h2>
 {% if not cards and not error %}<p>No eligible cards found for FC{{year}}.</p>{% endif %}
 <div class=grid>{% for c in cards %}<article class=card>{% if c.thumb %}<img loading=lazy src="{{c.thumb}}" alt="{{c.name}} card" onerror="this.hidden=true">{% endif %}<h3>{{c.name}} · {{c.rating or '—'}}</h3><p>{{c.primary_position or ''}} · {{c.squad or c.rarity or 'Ultimate Team'}}</p>{% if c.released_at %}<small>Released {{c.released_at.strftime('%d %b %Y')}}</small>{% elif c.first_seen_at %}<small>First tracked {{c.first_seen_at.strftime('%d %b %Y')}}</small>{% endif %}
 <form method=post action="{{url_for('preview_submit')}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=q value="{{q}}"><input type=hidden name=platform value="{{platform}}"><input type=hidden name=format value="{{format}}"><input type=hidden name=card_id value="{{c.source_card_id}}"><button>Preview video</button></form></article>{% endfor %}</div>
@@ -601,7 +715,7 @@ def create_app():
 
     def page(data=None,error=None,preview=None,platform=DEFAULT_PLATFORM,fmt='short',q=''):
         return render_template_string(PAGE,cards=data or [],error=error,preview=preview,
-            platform=platform,format=fmt,q=q,year=YEAR,token=token,jobs=dict(jobs),
+            platform=platform,format=fmt,q=q,year=YEAR,token=token,jobs=dict(jobs),topics=TOPICS,
             videos=sorted((p.name for p in OUT.glob('*.mp4')),reverse=True))
 
     def get_preview(id):
@@ -630,7 +744,9 @@ def create_app():
         verify(); platform,fmt=options(request.form); q=request.form.get('q','')[:100]
         try:
             card=art=art_url=None
-            if request.form.get('card_id'):
+            if request.form.get('topic'):
+                title,scenes=topic_plan(request.form['topic'],platform,fmt)
+            elif request.form.get('card_id'):
                 matches=cards(card_id=int(request.form['card_id']))
                 if not matches: raise ValueError('Card not found')
                 card=matches[0]
@@ -695,7 +811,7 @@ def create_app():
                 duration=render_video(OUT/(job+'.mp4'),scenes,p['card'],p['art'],p['logo'],p['platform'],p['format'],
                                       status=lambda s:jobs.__setitem__(job,s))
                 (OUT/(job+'.json')).write_text(json.dumps(dict(title=p['title'],duration=duration,
-                    format=p['format'],platform=p['platform'],artwork=p['art_url'],scenes=[{k:v for k,v in s.items() if k!='data'} for s in scenes]),ensure_ascii=False))
+                    format=p['format'],platform=p['platform'],artwork=p['art_url'],scenes=[{k:v for k,v in s.items() if k not in ('data','topic_art')} for s in scenes]),ensure_ascii=False))
                 jobs[job]='Ready'
             except Exception as exc:
                 LOG.exception('Render failed')
