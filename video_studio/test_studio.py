@@ -90,7 +90,7 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(response.status_code,200)
             token=re.search(rb'name=token value="([^"]+)"',response.data).group(1).decode()
             self.assertEqual(client.post('/preview',auth=auth,data={'token':'wrong'}).status_code,403)
-            response=client.post('/preview',auth=auth,data={'token':token,'card_id':str(card['source_card_id']),'platform':'pc','format':'short'},follow_redirects=True)
+            response=client.post('/preview',auth=auth,data={'token':token,'card_id':str(card['source_card_id']),'platform':'pc','format':'short','audio':'voice'},follow_redirects=True)
             self.assertEqual(response.status_code,200)
             self.assertIn(b'Card artwork verified',response.data)
             import base64
@@ -120,6 +120,74 @@ class StudioTests(unittest.TestCase):
                 self.assertEqual(len(list(Path(tmp).glob('*.mp4'))),1)
                 self.assertEqual(len(list(Path(tmp).glob('*.json'))),1)
 
+    def test_visual_plan_and_timing(self):
+        short=studio.visual_card_plan(sample(),'pc','short')
+        self.assertEqual([s['kind'] for s in short],['hero','bins','stats','outro'])
+        self.assertTrue(15<=sum(studio.visual_frames(short,'short'))/studio.FPS<=40)
+        long=studio.visual_card_plan(sample(),'pc','long')
+        self.assertEqual(sum(studio.visual_frames(long,'long'))/studio.FPS,63)
+        self.assertEqual(len({s['kind'] for s in long}),len(long))
+
+    def test_topic_storyboards(self):
+        from datetime import datetime, timezone
+        fixture=sample()
+        art=Image.new('RGBA',(350,500),'gold')
+        cards=[{**fixture,'source_card_id':i,'name':name} for i,name in enumerate(['Alpha','Beta','Gamma'],1)]
+        for topic in studio.TOPICS:
+            rows=[dict(source_card_id=c['source_card_id'],price=20000,before=17000,metric=-8 if topic=='fallers' else 20,tracked=datetime.now(timezone.utc),confirmed_release=False) for c in cards]
+            with patch.object(studio,'topic_rows',return_value=rows),patch.object(studio,'cards',side_effect=lambda card_id:[cards[card_id-1]]),patch.object(studio,'card_art',return_value=(art,'fixture')):
+                title,scenes=studio.topic_plan(topic,'ps5','short')
+                self.assertEqual([x['kind'] for x in scenes],['topic_intro']+['topic_card']*3+['topic_summary'])
+                self.assertEqual(len(scenes[0]['overview']),3)
+                for i,sc in enumerate(scenes):
+                    frame=studio.frame(sc,None,None,None,'ps5',i,len(scenes))
+                    self.assertEqual(frame.size,(1080,1920))
+                self.assertIsNotNone(scenes[1]['topic_art'])
+
+    def test_silent_web_flow(self):
+        card=sample()
+        art=Image.new('RGBA',(350,500),'gold')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{'STUDIO_PASSWORD':'test-secret'}), patch.object(studio,'OUT',Path(tmp)), patch.object(studio,'cards',return_value=[card]), patch.object(studio,'card_art',return_value=(art,studio.art_candidates(card)[0])), patch.object(studio,'history',side_effect=[card['bins'],[]]), patch.object(studio,'site_logo',return_value=None):
+            app=studio.create_app(); app.testing=True
+            client=app.test_client(); auth=('studio','test-secret')
+            response=client.get('/',auth=auth)
+            self.assertIn(b'value="silent" selected',response.data)
+            token=re.search(rb'name=token value="([^"]+)"',response.data).group(1).decode()
+            response=client.post('/preview',auth=auth,data={'token':token,'card_id':str(card['source_card_id'])},follow_redirects=True)
+            self.assertEqual(response.status_code,200)
+            self.assertIn(b'No synthetic speech',response.data)
+            self.assertNotIn(b'name="narration"',response.data)
+            pid=re.search(rb'name=preview_id value="([^"]+)"',response.data).group(1).decode()
+            class ImmediateThread:
+                def __init__(self,target,daemon): self.target=target
+                def start(self): self.target()
+            def fake_render(target,scenes,*args,**kwargs):
+                self.assertEqual(kwargs['audio_mode'],'silent')
+                target.write_bytes(b'fixture')
+                return 17
+            with patch.object(studio.threading,'Thread',ImmediateThread),patch.object(studio,'render_video',side_effect=fake_render):
+                response=client.post('/render',auth=auth,data={'token':token,'preview_id':pid})
+                self.assertEqual(response.status_code,302)
+                metadata=json.loads(next(Path(tmp).glob('*.json')).read_text())
+                self.assertEqual(metadata['audio_mode'],'silent')
+            self.assertEqual(client.get('/?audio=invalid',auth=auth).status_code,400)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg unavailable')
+    def test_silent_render_no_audio(self):
+        card=sample()
+        art=Image.new('RGBA',(350,500),'gold')
+        scenes=studio.visual_card_plan(card,'ps5','short')
+        def forbidden(*args): raise AssertionError('Silent render called TTS')
+        # Use the normal timing and actual FFmpeg encode.
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'silent.mp4'
+            duration=studio.render_video(path,scenes,card,art,None,'ps5','short',voice=forbidden)
+            out=subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(path)])
+            streams=json.loads(out)['streams']
+            self.assertEqual(len(streams),1)
+            self.assertEqual((streams[0]['codec_name'],streams[0]['width'],streams[0]['height']),('h264',1080,1920))
+            self.assertAlmostEqual(float(streams[0]['duration']),duration,places=2)
+    
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg unavailable')
     def test_render_smoke(self):
         card=sample()
@@ -130,16 +198,21 @@ class StudioTests(unittest.TestCase):
             return np.zeros(12000,dtype=np.float32)
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'smoke.mp4'
-            duration=studio.render_video(path,scenes,card,art,None,'pc','short',voice=voice)
+            duration=studio.render_video(path,scenes,card,art,None,'pc','short',voice=voice,audio_mode='captioned')
             out=subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(path)])
             streams=json.loads(out)['streams']
             self.assertEqual((streams[0]['codec_name'],streams[0]['width'],streams[0]['height']),('h264',1080,1920))
             self.assertEqual(streams[1]['codec_name'],'aac')
             self.assertAlmostEqual(float(streams[0]['duration']),duration,places=2)
             self.assertAlmostEqual(float(streams[1]['duration']),duration,places=2)
+            with patch.object(studio,'ass_file',side_effect=AssertionError('Unexpected burnt-in captions')):
+                studio.render_video(path,scenes,card,art,None,'pc','short',voice=voice,audio_mode='voice')
+            streams=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(path)]))['streams']
+            self.assertEqual([x['codec_type'] for x in streams],['video','audio'])
             with self.assertRaisesRegex(ValueError,'reach 61 seconds'):
-                studio.render_video(path,scenes,card,art,None,'pc','long',voice=voice)
+                studio.render_video(path,scenes,card,art,None,'pc','long',voice=voice,audio_mode='captioned')
 
 
 if __name__=='__main__':
     unittest.main()
+
