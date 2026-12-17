@@ -184,21 +184,43 @@ def number(value):
 def scene(kind, headline, narration, **extra):
     return dict(kind=kind, headline=headline, narration=narration, **extra)
 
+POSITIONS = {'ST':'striker','CF':'centre forward','CAM':'attacking midfielder','CM':'central midfielder','CDM':'defensive midfielder','LM':'left midfielder','RM':'right midfielder','LW':'left winger','RW':'right winger','LB':'left back','RB':'right back','CB':'centre back','LWB':'left wing back','RWB':'right wing back','GK':'goalkeeper'}
+
+def speech_text(text):
+    # Keep visible captions unchanged; expand football shorthand for the voice.
+    text = re.sub(r'\bEA\s*FC[.\s]+live\b', 'E A F C Live, as in live football', text, flags=re.I)
+    # A natural unambiguous spoken brand reference avoids the live/liv homograph.
+    text = text.replace('E A F C Live, as in live football', 'E A F C lyve')
+    text = re.sub(r'\b(?:'+'|'.join(POSITIONS)+r')\b', lambda m: POSITIONS[m.group()], text)
+    return text
+
+def spoken_price(value):
+    value = float(value)
+    if value >= 1000000:
+        return f'{value/1000000:.2f}'.rstrip('0').rstrip('.') + ' million'
+    if value >= 1000:
+        return f'{value/1000:.1f}'.rstrip('0').rstrip('.') + ' thousand'
+    return str(round(value))
+
 def plan(card, platform, format_name):
     name = card['name']
     rating = card.get('rating')
-    pos = card.get('primary_position') or ''
+    pos = POSITIONS.get(card.get('primary_position'), '')
     promo = card.get('squad') or card.get('rarity') or 'Ultimate Team'
     stats = sorted(stats_for(card), key=lambda item:item[1], reverse=True)
     bins, sales = card.get('bins', []), card.get('sales', [])
     intro = f"{name}. {rating} rated{' at '+pos if pos else ''}. Here is what stands out." if rating is not None else f"{name}. Here is what stands out on this card."
+    if bins and format_name == 'short':
+        intro = f"{spoken_price(bins[-1]['median'])} coins for {name}? Would you pay that for a {rating} rated {pos or 'player'}?"
+    elif rating is not None:
+        intro = f"Would {name} make your team? This is the {rating} rated {pos or 'player'}."
     result = [scene('hero', 'CARD SPOTLIGHT', intro)]
     if stats:
         spoken = ', '.join(f'{value} {key}' for key,value in stats[:3])
-        result.append(scene('stats','THE BIG NUMBERS', f'{spoken}. Those are the standout face stats.'))
+        result.append(scene('stats','THE BIG NUMBERS', f'{spoken}. That is where this card really stands out.'))
     if bins:
         latest = bins[-1]
-        result.append(scene('bins','THE MARKET', f"On {latest['day'].strftime('%d %B')}, the {platform_label(platform)} daily median listing was {number(latest['median'])} coins.", data=bins))
+        result.append(scene('bins','THE MARKET', f"The latest {platform_label(platform)} listing sample puts the typical asking price at {spoken_price(latest['median'])} coins.", data=bins))
     elif sales:
         latest = sales[-1]
         result.append(scene('sales','RECORDED SALES', f"On {latest['day'].strftime('%d %B')}, the {platform_label(platform)} median recorded sale was {number(latest['median'])} coins.", data=sales))
@@ -228,7 +250,7 @@ def plan(card, platform, format_name):
         if not stats or len(bins)<2:
             result.append(scene('profile','WHAT TO CHECK NEXT','Look at the current buy now price and compare several listings rather than relying on a single observation. For gameplay, check the detailed attributes, preferred foot and the roles that suit your formation.'))
         result.append(scene('profile','BEFORE YOU BUY','Compare the alternatives in the same position. Remember the transfer market tax when evaluating a trade, and do not assume the next price will match the previous one. Build the decision around your own squad and budget.'))
-    result.append(scene('outro','BUY OR WAIT?', 'Would you buy this card or wait? Drop your verdict. Follow EAFC Live for more.'))
+    result.append(scene('outro','BUY OR WAIT?', 'Would you spend your coins on this card, or upgrade the rest of your squad? Let us know.'))
     return result
 
 def custom_plan(title, subtitle, script):
@@ -449,7 +471,7 @@ def render_video(target, scenes, card, art, logo, platform, format_name, status=
     tracks=[]
     for i,s in enumerate(scenes):
         status(f'Narration {i+1}/{len(scenes)}')
-        wav=voice(s['narration'],speed)
+        wav=voice(speech_text(s['narration']),speed)
         # Small natural beat at each cut. Frame-align audio to avoid concat drift.
         frames=max(1,math.ceil((len(wav)+3600)/1000))
         tracks.append(np.pad(wav,(0,frames*1000-len(wav))))
