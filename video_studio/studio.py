@@ -53,7 +53,7 @@ def cards(search='', card_id=None):
         SELECT to_jsonb(futgg_players) AS raw, source_card_id,
                coalesce(nullif(btrim(display_name),''),nullif(btrim(name),'')) AS name, rating, primary_position,
                CASE WHEN rarity ~* 'squad builder|gauntlet builder|popular tactics|my squads' THEN NULL ELSE rarity END AS rarity,
-               CASE WHEN squad ~* 'squad builder|gauntlet builder|popular tactics|my squads' THEN NULL ELSE squad END AS squad, released_at
+               CASE WHEN squad ~* 'squad builder|gauntlet builder|popular tactics|my squads' THEN NULL ELSE squad END AS squad, released_at, first_seen_at
         FROM futgg_players
         WHERE game_year=%s AND is_active AND (released_at IS NULL OR released_at <= now())
           AND coalesce(nullif(btrim(display_name),''),nullif(btrim(name),'')) IS NOT NULL
@@ -187,10 +187,8 @@ def scene(kind, headline, narration, **extra):
 POSITIONS = {'ST':'striker','CF':'centre forward','CAM':'attacking midfielder','CM':'central midfielder','CDM':'defensive midfielder','LM':'left midfielder','RM':'right midfielder','LW':'left winger','RW':'right winger','LB':'left back','RB':'right back','CB':'centre back','LWB':'left wing back','RWB':'right wing back','GK':'goalkeeper'}
 
 def speech_text(text):
-    # Keep visible captions unchanged; expand football shorthand for the voice.
-    text = re.sub(r'\bEA\s*FC[.\s]+live\b', 'E A F C Live, as in live football', text, flags=re.I)
-    # A natural unambiguous spoken brand reference avoids the live/liv homograph.
-    text = text.replace('E A F C Live, as in live football', 'E A F C lyve')
+    # Brand stays on screen; avoid ambiguous homographs in the spoken call to action.
+    text = re.sub(r'\bEA\s*FC[.\s]+live\b', 'E A Sports F C updates', text, flags=re.I)
     text = re.sub(r'\b(?:'+'|'.join(POSITIONS)+r')\b', lambda m: POSITIONS[m.group()], text)
     return text
 
@@ -209,23 +207,49 @@ def plan(card, platform, format_name):
     promo = card.get('squad') or card.get('rarity') or 'Ultimate Team'
     stats = sorted(stats_for(card), key=lambda item:item[1], reverse=True)
     bins, sales = card.get('bins', []), card.get('sales', [])
-    intro = f"{name}. {rating} rated{' at '+pos if pos else ''}. Here is what stands out." if rating is not None else f"{name}. Here is what stands out on this card."
-    if bins and format_name == 'short':
-        intro = f"{spoken_price(bins[-1]['median'])} coins for {name}? Would you pay that for a {rating} rated {pos or 'player'}?"
-    elif rating is not None:
-        intro = f"Would {name} make your team? This is the {rating} rated {pos or 'player'}."
+    market = bins or sales
+    latest = market[-1] if market else None
+    price = spoken_price(latest['median']) if latest else None
+    label = 'PC' if platform == 'pc' else 'console'
+    if price and bins:
+        intro = f"{price} coins for {name}? Let's see what you're getting for your money."
+    elif price:
+        intro = f"{name} has been selling for around {price} coins. Worth a look?"
+    else:
+        intro = f"Would you put {name} in your team? Here's the {rating or ''} rated {pos or 'card'}."
     result = [scene('hero', 'CARD SPOTLIGHT', intro)]
     if stats:
-        spoken = ', '.join(f'{value} {key}' for key,value in stats[:3])
-        result.append(scene('stats','THE BIG NUMBERS', f'{spoken}. That is where this card really stands out.'))
-    if bins:
-        latest = bins[-1]
-        result.append(scene('bins','THE MARKET', f"The latest {platform_label(platform)} listing sample puts the typical asking price at {spoken_price(latest['median'])} coins.", data=bins))
-    elif sales:
-        latest = sales[-1]
-        result.append(scene('sales','RECORDED SALES', f"On {latest['day'].strftime('%d %B')}, the {platform_label(platform)} median recorded sale was {number(latest['median'])} coins.", data=sales))
+        top = dict(stats)
+        if pos == 'goalkeeper':
+            keys = [k for k in ('reflexes','diving','handling') if k in top]
+        elif pos in ('centre back','left back','right back','defensive midfielder'):
+            keys = [k for k in ('defending','physicality','pace') if k in top]
+        elif pos in ('central midfielder','attacking midfielder','left midfielder','right midfielder'):
+            keys = [k for k in ('passing','dribbling','pace') if k in top]
+        else:
+            keys = [k for k in ('pace','shooting','dribbling') if k in top]
+        if not keys: keys = [k for k,v in stats[:3]]
+        numbers = ', '.join(f'{top[k]} {k}' for k in keys[:-1])
+        numbers = (numbers + ' and ' if numbers else '') + f'{top[keys[-1]]} {keys[-1]}'
+        line = f"You're getting {numbers}."
+        if pos in ('central midfielder','attacking midfielder') and top.get('passing',0)>=85:
+            line += " If you like playing through the middle, that's worth a look."
+        elif top.get('pace',0)>=90 and pos != 'goalkeeper':
+            line += " Pace certainly isn't the issue here."
+        result.append(scene('stats','THE BIG NUMBERS',line))
+    if latest:
+        kind = 'bins' if bins else 'sales'
+        if len(market)>1 and market[0]['median']>0:
+            change = (latest['median']/market[0]['median']-1)*100
+            if abs(change)>=2:
+                line = f"On {label}, {'asking prices' if bins else 'recorded sale prices'} are {'up' if change>0 else 'down'} around {abs(change):.0f} percent across our recent samples."
+            else:
+                line = f"The recent {label} {'listing' if bins else 'sale'} samples have barely moved overall."
+        else:
+            line = f"We've only got one day of {label} {'listing' if bins else 'sale'} data, so it's too early to call a trend."
+        result.append(scene(kind,'THE MARKET' if bins else 'RECORDED SALES',line,data=market))
     else:
-        result.append(scene('missing','PRICE NOT CONFIRMED','No recent market sample for this card. Check the live listings before spending.'))
+        result.append(scene('missing','PRICE NOT CONFIRMED',"We haven't got a recent price for this one yet, so I'm not going to guess."))
     if format_name == 'long':
         # Additional distinct editorial beats; no fake prices, predictions or performance claims.
         raw = card.get('raw') or {}
@@ -250,7 +274,7 @@ def plan(card, platform, format_name):
         if not stats or len(bins)<2:
             result.append(scene('profile','WHAT TO CHECK NEXT','Look at the current buy now price and compare several listings rather than relying on a single observation. For gameplay, check the detailed attributes, preferred foot and the roles that suit your formation.'))
         result.append(scene('profile','BEFORE YOU BUY','Compare the alternatives in the same position. Remember the transfer market tax when evaluating a trade, and do not assume the next price will match the previous one. Build the decision around your own squad and budget.'))
-    result.append(scene('outro','BUY OR WAIT?', 'Would you spend your coins on this card, or upgrade the rest of your squad? Let us know.'))
+    result.append(scene('outro','BUY OR WAIT?', ('Would you pay that, or put the coins into the rest of your team?' if price else 'Would this card get into your starting eleven?')))
     return result
 
 def custom_plan(title, subtitle, script):
@@ -456,7 +480,7 @@ def synthesize(text, speed):
     from kokoro import KPipeline
     if pipeline is None:
         pipeline=KPipeline(lang_code='b',repo_id='hexgrad/Kokoro-82M',device='cpu')
-    chunks=[np.asarray(a,dtype=np.float32) for _,_,a in pipeline(text,voice='bm_george',speed=speed) if a is not None]
+    chunks=[np.asarray(a,dtype=np.float32) for _,_,a in pipeline(text,voice=os.getenv('STUDIO_VOICE','bm_george'),speed=speed) if a is not None]
     if not chunks: raise ValueError('No narration generated')
     return np.concatenate(chunks)
 
@@ -467,7 +491,7 @@ def write_wav(path, samples):
 
 def render_video(target, scenes, card, art, logo, platform, format_name, status=lambda x:None, voice=synthesize):
     """Preflight speech, then use FFmpeg motion + timed captions; one final audio mux."""
-    speed=1.13 if format_name=='short' else 1.0
+    speed=1.06 if format_name=='short' else 1.0
     tracks=[]
     for i,s in enumerate(scenes):
         status(f'Narration {i+1}/{len(scenes)}')
@@ -529,7 +553,7 @@ PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8><meta name=view
 <form class="panel controls" method=get><div><label for=q>Search cards</label><input id=q name=q value="{{q}}" placeholder="Player or promo"></div><div><label for=market>Market</label><select id=market name=platform><option value=ps5 {{'selected' if platform=='ps5'}}>Console</option><option value=pc {{'selected' if platform=='pc'}}>PC</option></select></div><div><label for=format>Video length</label><select id=format name=format><option value=short {{'selected' if format=='short'}}>Short (typically 15–45s)</option><option value=long {{'selected' if format=='long'}}>Long (61+s)</option></select></div><button>Search / apply</button></form>
 <h2>Card library</h2>
 {% if not cards and not error %}<p>No eligible cards found for FC{{year}}.</p>{% endif %}
-<div class=grid>{% for c in cards %}<article class=card>{% if c.thumb %}<img loading=lazy src="{{c.thumb}}" alt="{{c.name}} card" onerror="this.hidden=true">{% endif %}<h3>{{c.name}} · {{c.rating or '—'}}</h3><p>{{c.primary_position or ''}} · {{c.squad or c.rarity or 'Ultimate Team'}}</p><small>{{c.released_at.strftime('%d %b %Y') if c.released_at else 'Release date unverified'}}</small>
+<div class=grid>{% for c in cards %}<article class=card>{% if c.thumb %}<img loading=lazy src="{{c.thumb}}" alt="{{c.name}} card" onerror="this.hidden=true">{% endif %}<h3>{{c.name}} · {{c.rating or '—'}}</h3><p>{{c.primary_position or ''}} · {{c.squad or c.rarity or 'Ultimate Team'}}</p>{% if c.released_at %}<small>Released {{c.released_at.strftime('%d %b %Y')}}</small>{% elif c.first_seen_at %}<small>First tracked {{c.first_seen_at.strftime('%d %b %Y')}}</small>{% endif %}
 <form method=post action="{{url_for('preview_submit')}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=q value="{{q}}"><input type=hidden name=platform value="{{platform}}"><input type=hidden name=format value="{{format}}"><input type=hidden name=card_id value="{{c.source_card_id}}"><button>Preview video</button></form></article>{% endfor %}</div>
 <h2>Custom commentary</h2><form class=panel method=post action="{{url_for('preview_submit')}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=platform value="{{platform}}"><input type=hidden name=format value="{{format}}"><label>Headline</label><input name=title required maxlength=75><label>Topic</label><input name=subtitle required maxlength=100><label>Narration (short: 35–90 words; long: 160–280 words)</label><textarea name=script rows=5 required maxlength=2500></textarea><button>Preview custom video</button></form>
 {% endif %}
