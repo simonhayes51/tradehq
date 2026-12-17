@@ -11,6 +11,7 @@ import hashlib
 import logging
 import re
 import wave
+import base64
 from pathlib import Path
 from datetime import datetime, timezone
 from functools import wraps, lru_cache
@@ -44,17 +45,22 @@ def db_connect():
 
 def cards(search='', card_id=None):
     where = 'AND source_card_id=%s' if card_id is not None else """
-        AND (%s='' OR coalesce(display_name,name) ILIKE %s
+        AND (%s='' OR coalesce(nullif(btrim(display_name),''),nullif(btrim(name),'')) ILIKE %s
              OR coalesce(squad,rarity,'') ILIKE %s)"""
     args = (YEAR, card_id) if card_id is not None else (YEAR, search, '%'+search+'%', '%'+search+'%')
     with db_connect() as db:
         return db.execute("""
         SELECT to_jsonb(futgg_players) AS raw, source_card_id,
-               coalesce(display_name,name) AS name, rating, primary_position, rarity, squad, released_at
+               coalesce(nullif(btrim(display_name),''),nullif(btrim(name),'')) AS name, rating, primary_position,
+               CASE WHEN rarity ~* 'squad builder|gauntlet builder|popular tactics|my squads' THEN NULL ELSE rarity END AS rarity,
+               CASE WHEN squad ~* 'squad builder|gauntlet builder|popular tactics|my squads' THEN NULL ELSE squad END AS squad, released_at
         FROM futgg_players
         WHERE game_year=%s AND is_active AND (released_at IS NULL OR released_at <= now())
+          AND coalesce(nullif(btrim(display_name),''),nullif(btrim(name),'')) IS NOT NULL
+          AND rating BETWEEN 1 AND 99
         """ + where + """
-        ORDER BY coalesce(released_at,first_seen_at) DESC NULLS LAST,
+        ORDER BY (nullif(card_image_stored_url,'') IS NOT NULL OR nullif(card_image_stored_key,'') IS NOT NULL) DESC,
+                 coalesce(released_at,first_seen_at) DESC NULLS LAST,
                  rating DESC NULLS LAST, source_card_id DESC LIMIT 60
         """, args).fetchall()
 
@@ -239,7 +245,7 @@ def custom_plan(title, subtitle, script):
 
 @lru_cache(maxsize=128)
 def font(size, bold=True):
-    name = 'DejaVuSansCondensed-Bold.ttf' if bold else 'DejaVuSans.ttf'
+    name = 'DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf'
     return ImageFont.truetype(str(FONT_DIR/name), size)
 
 def fit(draw, value, size, width):
@@ -495,7 +501,7 @@ PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8><meta name=view
 {% if preview.art_url %}<p>Card artwork verified · {{preview.art_url}}</p>{% endif %}
 <p class=muted>Preview the actual render layouts and edit the narration for each scene. Captions use compact phrases and are timed to the generated voice. Preview images show the layout before animation.</p>
 <form method=post action="{{url_for('render_submit')}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=preview_id value="{{preview.id}}">
-<div class=story>{% for s in preview.scenes %}<article><img src="{{url_for('preview_image',preview_id=preview.id,index=loop.index0)}}" alt="{{s.headline}}"><label for="scene{{loop.index0}}">{{s.headline}}</label><textarea id="scene{{loop.index0}}" name="narration" maxlength=850 required>{{s.narration}}</textarea></article>{% endfor %}</div>
+<div class=story>{% for s in preview.scenes %}<article><img src="{{preview.images[loop.index0]}}" alt="{{s.headline}}"><label for="scene{{loop.index0}}">{{s.headline}}</label><textarea id="scene{{loop.index0}}" name="narration" maxlength=850 required>{{s.narration}}</textarea></article>{% endfor %}</div>
 <button type=submit>Render {{'61+ second' if preview.format=='long' else 'short'}} video</button></form>
 {% else %}
 <form class="panel controls" method=get><div><label for=q>Search cards</label><input id=q name=q value="{{q}}" placeholder="Player or promo"></div><div><label for=market>Market</label><select id=market name=platform><option value=ps5 {{'selected' if platform=='ps5'}}>Console</option><option value=pc {{'selected' if platform=='pc'}}>PC</option></select></div><div><label for=format>Video length</label><select id=format name=format><option value=short {{'selected' if format=='short'}}>Short (typically 15–45s)</option><option value=long {{'selected' if format=='long'}}>Long (61+s)</option></select></div><button>Search / apply</button></form>
@@ -508,6 +514,15 @@ PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8><meta name=view
 <h2>Render queue</h2><div class=panel>{% for id,status in jobs.items() %}<div class=job><strong>{{id[:8]}}</strong><span>{{status}}</span>{% if status=='Ready' %}<a href="{{url_for('video',filename=id+'.mp4',download=1)}}">Download</a>{% endif %}</div>{% else %}<span class=muted>No jobs in this session.</span>{% endfor %}<p><a href="{{url_for('home',q=q,platform=platform,format=format)}}">Refresh queue</a></p></div>
 <h2>Saved videos</h2><div class=panel>{% for file in videos %}<div class=job><span>{{file}}</span><a href="{{url_for('video',filename=file)}}">Watch</a><a href="{{url_for('video',filename=file,download=1)}}">Download</a></div>{% else %}<span class=muted>No saved videos yet.</span>{% endfor %}</div>
 </main></body></html>"""
+
+def storyboard_jpeg(p,index):
+    s=p['scenes'][index]
+    im=frame(s,p['card'],p['art'],p['logo'],p['platform'],index,len(p['scenes']))
+    d=ImageDraw.Draw(im); groups=caption_groups(s['narration'])
+    if groups: text_at(d,(490,1535),groups[0],52,ACCENT,785,'mm')
+    im.thumbnail((540,960),Image.Resampling.LANCZOS)
+    output=BytesIO(); im.save(output,format='JPEG',quality=88); output.seek(0)
+    return output
 
 def create_app():
     from flask import Flask, request, render_template_string, send_from_directory, abort, redirect, url_for, send_file
@@ -591,6 +606,10 @@ def create_app():
             p=dict(id=id,title=title,scenes=scenes,card=card,art=art,art_url=art_url,logo=site_logo(),
                 platform=platform,format=fmt,created=datetime.now(timezone.utc),q=q,
                 words=sum(len(s['narration'].split()) for s in scenes))
+            p['images'] = []
+            for i, scene_item in enumerate(scenes):
+                image_bytes = storyboard_jpeg(p, i).getvalue()
+                p['images'].append('data:image/jpeg;base64,' + base64.b64encode(image_bytes).decode('ascii'))
             with preview_lock:
                 while len(previews)>=6: previews.pop(next(iter(previews)))
                 previews[id]=p
@@ -610,13 +629,7 @@ def create_app():
     def preview_image(preview_id,index):
         p=get_preview(preview_id)
         if not 0<=index<len(p['scenes']): abort(404)
-        s=p['scenes'][index]
-        im=frame(s,p['card'],p['art'],p['logo'],p['platform'],index,len(p['scenes']))
-        d=ImageDraw.Draw(im); groups=caption_groups(s['narration'])
-        if groups: text_at(d,(490,1535),groups[0],52,ACCENT,785,'mm')
-        im.thumbnail((540,960),Image.Resampling.LANCZOS)
-        output=BytesIO(); im.save(output,format='JPEG',quality=88); output.seek(0)
-        return send_file(output,mimetype='image/jpeg',max_age=0)
+        return send_file(storyboard_jpeg(p,index),mimetype='image/jpeg',max_age=0)
 
     @app.post('/render')
     @auth
