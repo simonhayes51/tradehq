@@ -1,302 +1,671 @@
-import os, secrets, subprocess, tempfile, uuid, threading, math, json
+"""EAFC Studio: single-worker, read-only, CPU-only vertical video production."""
+import os
+import secrets
+import subprocess
+import tempfile
+import uuid
+import threading
+import math
+import json
+import hashlib
+import logging
+import re
+import wave
 from pathlib import Path
 from datetime import datetime, timezone
-from functools import wraps
-from flask import Flask, request, render_template_string, send_from_directory, abort, redirect
-from psycopg import connect
-from psycopg.rows import dict_row
-from PIL import Image, ImageDraw, ImageFont
-import soundfile as sf
-import re
+from functools import wraps, lru_cache
 from urllib.parse import urlparse
-from urllib.request import urlopen
+from urllib.request import build_opener, HTTPRedirectHandler, Request
 from io import BytesIO
+
+from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 
-app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 32768
-OUT = Path(os.getenv('OUTPUT_DIR','output')).resolve()
-OUT.mkdir(exist_ok=True)
-PASSWORD = os.environ['STUDIO_PASSWORD']
-YEAR = int(os.getenv('GAME_YEAR','27'))
-PLATFORM = os.getenv('MARKET_PLATFORM','console')
+LOG = logging.getLogger(__name__)
+YEAR = int(os.getenv('GAME_YEAR', '27'))
+DEFAULT_PLATFORM = 'pc' if os.getenv('MARKET_PLATFORM', 'ps5').lower() == 'pc' else 'ps5'
+OUT = Path(os.getenv('OUTPUT_DIR', 'output')).resolve()
+R2 = os.getenv('CARD_ART_BASE_URL', 'https://pub-72feccf0cfbc486493323bf0d7c3a8b5.r2.dev').rstrip('/')
+LOGO_URL = 'https://app.eafc.live/icons/icon-512x512.png'
+FPS = 24
+W, H = 1080, 1920
+ACCENT = '#aaff50'
+MUTED = '#b4c9cb'
+FONT_DIR = Path('/usr/share/fonts/truetype/dejavu')
 lock = threading.Lock()
 jobs = {}
 pipeline = None
-FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
 
-def auth(fn):
-    @wraps(fn)
-    def wrapped(*a, **kw):
-        credentials = request.authorization
-        if not credentials or not secrets.compare_digest(credentials.password or '', PASSWORD):
-            return 'Authentication required', 401, {'WWW-Authenticate':'Basic realm="EAFC Studio"'}
-        return fn(*a, **kw)
-    return wrapped
+def db_connect():
+    from psycopg import connect
+    from psycopg.rows import dict_row
+    return connect(os.environ['DATABASE_URL'], row_factory=dict_row,
+                   options='-c default_transaction_read_only=on -c statement_timeout=15000')
 
-def cards(search=''):
-    with connect(os.environ['DATABASE_URL'], row_factory=dict_row, options='-c default_transaction_read_only=on -c statement_timeout=15000') as db:
+def cards(search='', card_id=None):
+    where = 'AND source_card_id=%s' if card_id is not None else """
+        AND (%s='' OR coalesce(display_name,name) ILIKE %s
+             OR coalesce(squad,rarity,'') ILIKE %s)"""
+    args = (YEAR, card_id) if card_id is not None else (YEAR, search, '%'+search+'%', '%'+search+'%')
+    with db_connect() as db:
         return db.execute("""
-        SELECT to_jsonb(futgg_players) AS raw, source_card_id, coalesce(display_name,name) AS name, rating,
-               primary_position, rarity, squad, released_at, pace, shooting,
-               passing, dribbling, defending, physicality
+        SELECT to_jsonb(futgg_players) AS raw, source_card_id,
+               coalesce(display_name,name) AS name, rating, primary_position, rarity, squad, released_at
         FROM futgg_players
         WHERE game_year=%s AND is_active AND (released_at IS NULL OR released_at <= now())
-        AND (%s='' OR coalesce(display_name,name) ILIKE %s OR coalesce(squad,rarity,'') ILIKE %s)
-        ORDER BY coalesce(released_at, first_seen_at) DESC NULLS LAST, rating DESC NULLS LAST, source_card_id DESC LIMIT 60
-        """,(YEAR,search,"%"+search+"%","%"+search+"%")).fetchall()
+        """ + where + """
+        ORDER BY coalesce(released_at,first_seen_at) DESC NULLS LAST,
+                 rating DESC NULLS LAST, source_card_id DESC LIMIT 60
+        """, args).fetchall()
 
-def font(size):
-    return ImageFont.truetype(FONT,size)
+def history(card, platform, sales=False):
+    if platform not in ('ps5', 'pc'):
+        raise ValueError('Invalid market')
+    table = 'futgg_sales_history' if sales else ('futbot_pc_bin_history' if platform == 'pc' else 'futgg_bin_history')
+    price, stamp = ('sold_price','approximate_sold_at') if sales else ('lowest_bin','captured_at')
+    # Table and column names above are fixed constants, never user input.
+    with db_connect() as db:
+        return db.execute(f"""
+            SELECT ({stamp} AT TIME ZONE 'UTC')::date AS day, count(*) AS observations,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY {price}) AS median,
+                   min({price}) AS low, max({price}) AS high
+            FROM {table}
+            WHERE source_card_id=%s AND game_year=%s AND platform=%s
+              AND {stamp} >= now()-interval '14 days' AND {stamp} <= now() AND {price}>0
+            GROUP BY 1 ORDER BY 1
+        """, (card['source_card_id'], YEAR, platform)).fetchall()
 
-def wrap(draw, text, size, width):
-    lines=[]; line=''
-    for word in text.split():
-        candidate=(line+' '+word).strip()
-        if line and draw.textlength(candidate,font=font(size))>width:
-            lines.append(line); line=word
-        else: line=candidate
-    return lines+[line]
+def platform_label(platform):
+    return 'PC' if platform == 'pc' else 'CONSOLE'
 
-LOGO_URL = 'https://app.eafc.live/icons/icon-512x512.png'
-
-def site_logo():
-    path=OUT/'brand-logo-512.png'
-    try:
-        if path.exists():
-            with Image.open(path) as im: return im.convert('RGBA')
-        with urlopen(LOGO_URL,timeout=10) as response:
-            data=response.read(1_000_001)
-        if len(data)>1_000_000: raise ValueError('Logo too large')
-        with Image.open(BytesIO(data)) as im:
-            im.thumbnail((512,512))
-            logo=im.convert('RGBA')
-        logo.save(path)
-        return logo
-    except Exception:
-        app.logger.warning('Logo unavailable',exc_info=True)
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
-def card_art(card):
-    if not card: return None
-    raw=card.get('raw') or {}
-    for key in ('card_image_stored_url','card_image_url','card_art_url','image_url','card_image','image','player_image_url','face_image_url'):
-        url=raw.get(key)
-        if not isinstance(url,str): continue
-        parsed=urlparse(url)
-        if parsed.scheme!='https' or not parsed.hostname or not any(parsed.hostname==h or parsed.hostname.endswith('.'+h) for h in ('fut.gg','futbin.com','ea.com','easports.com','pub-72feccf0cfbc486493323bf0d7c3a8b5.r2.dev')): continue
-        try:
-            with urlopen(url,timeout=8) as response:
-                if urlparse(response.geturl()).hostname != parsed.hostname: continue
-                data=response.read(5_000_001)
-            if len(data)>5_000_000: continue
-            im=Image.open(BytesIO(data)); im.thumbnail((550,650)); return im.convert('RGBA')
-        except Exception: continue
-    return None
-
-def bin_data(card):
-    with connect(os.environ['DATABASE_URL'], row_factory=dict_row, options='-c default_transaction_read_only=on -c statement_timeout=15000') as db:
-        return db.execute("""
-            SELECT date_trunc('day', captured_at AT TIME ZONE 'UTC')::date AS day,
-                   count(*) AS observations, percentile_cont(0.5) WITHIN GROUP (ORDER BY lowest_bin) AS median,
-                   min(lowest_bin) AS low, max(lowest_bin) AS high
-            FROM futgg_bin_history
-            WHERE source_card_id=%s AND game_year=%s AND platform=%s
-              AND captured_at >= now()-interval '14 days' AND captured_at <= now() AND lowest_bin>0
-            GROUP BY 1 ORDER BY 1
-        """,(card['source_card_id'],YEAR,PLATFORM)).fetchall()
-
-def sales_data(card):
-    with connect(os.environ['DATABASE_URL'], row_factory=dict_row, options='-c default_transaction_read_only=on -c statement_timeout=15000') as db:
-        return db.execute("""
-            SELECT date_trunc('day', approximate_sold_at AT TIME ZONE 'UTC')::date AS day,
-                   count(*) AS sales, percentile_cont(0.5) WITHIN GROUP (ORDER BY sold_price) AS median
-            FROM futgg_sales_history
-            WHERE source_card_id=%s AND game_year=%s AND platform=%s
-              AND approximate_sold_at >= now()-interval '14 days'
-              AND approximate_sold_at <= now() AND sold_price>0
-            GROUP BY 1 ORDER BY 1
-        """,(card['source_card_id'],YEAR,PLATFORM)).fetchall()
-
-def auto_script(c):
-    raw=c.get('raw') or {}
-    details=[]
-    for key,label in [('skill_moves','star skill moves'),('weak_foot','star weak foot'),('height_cm','centimetres tall'),('foot','preferred foot'),('accelerate_type','acceleration type')]:
-        if raw.get(key): details.append(f'{raw[key]} {label}')
-    sales=c.get('sales') or []
-    market='We are not quoting a live market price in this breakdown, so check the current listings before making a decision.'
-    if sales:
-        latest=sales[-1]
-        market=f"On {latest['day'].strftime('%d %B')}, the recorded median sale price was {int(latest['median']):,} coins, across {latest['sales']} captured sales. This is a sample of observed transactions, not the current buy now price or total market volume."
-    bins=c.get('bins') or []
-    if bins:
-        latest=bins[-1]
-        market+=f" The daily median observed buy now listing on {latest['day'].strftime('%d %B')} was {int(latest['median']):,} coins."
-        if len(bins)>1:
-            change=(latest['median']/bins[0]['median']-1)*100
-            market+=f" That is a change of {abs(change):.1f} percent {'up' if change>=0 else 'down'} from {bins[0]['day'].strftime('%d %B')}."
-    profile=('The recorded player profile includes '+', '.join(details)+'.') if details else ''
-    name=c['name']; pos=c['primary_position'] or 'listed position'; rating=c['rating']
-    keys=('diving','handling','kicking','reflexes','speed','positioning') if pos=='GK' else ('pace','shooting','passing','dribbling','defending','physicality')
-    stats=[(k,raw[k]) for k in keys if raw.get(k) is not None]
-    stats.sort(key=lambda x:x[1],reverse=True)
-    facts=', '.join(f'{v} {k}' for k,v in stats)
-    strongest=f'The highest face stat is {stats[0][0]} at {stats[0][1]}.' if stats else 'Detailed face stats are not available in this record.'
-    return f"""Here is a closer look at {name} in FC{YEAR}. This is a {rating} rated card, listed at {pos}. Before you decide whether this belongs in your team, look beyond the overall rating. {('The recorded face stats are '+facts+'.') if facts else ''} {strongest} {profile} Those numbers are a useful starting point, but they do not tell the whole story. Think about the role you actually need in your squad. For an attacking role, compare the movement and finishing attributes with your current player. For a midfield role, consider passing and ball control. For defensive duties, look at the defensive and physical attributes together. Chemistry, playstyles and the individual in game attributes can also change how a card feels. Do not assume a high overall rating automatically means better value. Compare the card with alternatives in the same position before spending coins. {market} Follow EAFC Live for more card breakdowns based on the recorded Ultimate Team data."""
-
-def frame(path, title, subtitle, caption, index, total, card=None, art=None, logo=None):
-    im=Image.new('RGB',(1080,1920),'#101216'); d=ImageDraw.Draw(im)
-    d.rectangle((0,0,1080,18),fill='#ff761c')
-    if logo is not None:
-        mark=logo.copy(); mark.thumbnail((100,100))
-        im.paste(mark,(70,65),mark)
-    d.text((190 if logo is not None else 70,90),'EAFC.LIVE',font=font(62),fill='#ff761c')
-    d.text((70,185),'ULTIMATE TEAM  /  RELEASE WATCH',font=font(30),fill='#aab0bc')
-    mode=index%4
-    y=260
-    for line in wrap(d,title,64,850)[:3]:
-        d.text((70,y),line,font=font(64),fill='white'); y+=78
-    y=max(y+20,490)
-    if card:
-        if mode==3 and (card.get('sales') or card.get('bins')):
-            use_bins=bool(card.get('bins')) and (not card.get('sales') or (index//4)%2==0)
-            data=card['bins'] if use_bins else card['sales']; values=[float(x['median']) for x in data]
-            lo=min(values); hi=max(values); span=max(hi-lo,1)
-            d.text((75,y),'OBSERVED BIN' if use_bins else 'RECORDED SALES',font=font(48),fill='#ff761c')
-            d.text((75,y+65),f"{int(values[-1]):,} coins",font=font(80),fill='white')
-            d.text((75,y+160),f"{PLATFORM.upper()} | Daily median | UTC",font=font(30),fill='#b8c0cd')
-            x0,x1=100,900; y0,y1=y+250,y+540
-            days=max((data[-1]['day']-data[0]['day']).days,1)
-            pts=[(x0+(x1-x0)*(v['day']-data[0]['day']).days/days,y1-(y1-y0)*(float(v['median'])-lo)/span) for v in data]
-            for yy in (y0,(y0+y1)//2,y1): d.line((x0,yy,x1,yy),fill='#353b45',width=2)
-            if len(pts)>1: d.line(pts,fill='#ff761c',width=8)
-            for xx,yy in pts: d.ellipse((xx-8,yy-8,xx+8,yy+8),fill='white')
-            d.text((75,y1+20),str(data[0]['day']),font=font(30),fill='#b8c0cd')
-            d.text((680,y1+20),str(data[-1]['day']),font=font(30),fill='#b8c0cd')
-        elif mode==0 or mode==3:
-            if art:
-                im.paste(art,(int((1080-art.width)/2),y),art)
-            else:
-                d.rounded_rectangle((290,y,790,y+450),radius=45,fill='#292e38',outline='#ff761c',width=5)
-                d.text((340,y+45),str(card['rating']),font=font(150),fill='#ff761c')
-                d.text((340,y+235),str(card['primary_position'] or ''),font=font(60),fill='white')
-                for j,line in enumerate(wrap(d,card['name'],44,410)[:2]): d.text((340,y+320+j*50),line,font=font(44),fill='white')
-        else:
-            stats=[('PAC','pace'),('SHO','shooting'),('PAS','passing'),('DRI','dribbling'),('DEF','defending'),('PHY','physicality')]
-            if card.get('primary_position')=='GK':
-                stats=[('DIV','diving'),('HAN','handling'),('KIC','kicking'),('REF','reflexes'),('SPD','speed'),('POS','positioning')]
-                card={**card,**{k:(card.get('raw') or {}).get(k) for _,k in stats}}
-            if mode==2: stats.sort(key=lambda item:card.get(item[1]) or 0,reverse=True)
-            for j,(label,key) in enumerate(stats):
-                v=card.get(key)
-                yy=y+j*94
-                d.text((75,yy),label,font=font(38),fill='#b8c0cd')
-                d.rounded_rectangle((200,yy+12,820,yy+46),radius=17,fill='#353b45')
-                if v is not None and v>0: d.rounded_rectangle((200,yy+12,200+620*min(v,99)/99,yy+46),radius=12,fill='#ff761c')
-                d.text((850,yy),str(v) if v is not None else '—',font=font(42),fill='white')
-    else:
-        for line in wrap(d,subtitle,54,850)[:5]:
-            d.text((75,y),line,font=font(54),fill='#ffb36d'); y+=75
-    d.rounded_rectangle((55,1250,975,1600),radius=28,fill='#20242d')
-    y=1280
-    for j,line in enumerate(wrap(d,caption,56,850)[:5]):
-        d.text((80,y),line,font=font(56),fill='#ffb36d' if j==0 else 'white'); y+=62
-    d.rectangle((70,1650,970,1660),fill='#353b45')
-    d.rectangle((70,1650,70+900*(index+1)/total,1660),fill='#ff761c')
-    d.text((70,1710),'EAFC.LIVE  •  FC'+str(YEAR),font=font(32),fill='#aab0bc')
-    im.save(path)
-
-def run(*args):
-    subprocess.run(args,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=600)
-
-def render(job, title, subtitle, script, card=None):
-    global pipeline
+def allowed_url(url):
     try:
-        from kokoro import KPipeline
-        if pipeline is None: pipeline=KPipeline(lang_code='b',repo_id='hexgrad/Kokoro-82M')
-        # Short caption blocks, with audio generated separately for accurate timing.
-        art=card_art(card)
+        p = urlparse(url)
+        return (p.scheme == 'https' and not p.username and not p.password and
+                p.port in (None, 443) and p.hostname and
+                (p.hostname in (urlparse(R2).hostname, 'app.eafc.live') or
+                 any(p.hostname == h or p.hostname.endswith('.'+h) for h in ('fut.gg','futbin.com','ea.com','easports.com'))))
+    except ValueError:
+        return False
+
+def art_candidates(card):
+    raw = card.get('raw') or {}
+    prefix = f"fc{YEAR}/futgg-card-images/{int(card['source_card_id'])}/"
+    key = str(raw.get('card_image_stored_key') or '').lstrip('/')
+    digest = str(raw.get('card_image_stored_hash') or '')
+    stored = str(raw.get('card_image_stored_url') or '')
+    if not key and re.fullmatch(r'[a-fA-F0-9]{64}', digest):
+        key = prefix + digest[:16] + '.webp'
+    candidates = []
+    if key.startswith(prefix) and re.fullmatch(r'[a-fA-F0-9]{16}\.webp', key[len(prefix):]):
+        candidates.append(R2+'/'+key)
+    if stored and allowed_url(stored) and urlparse(stored).path.lstrip('/').startswith(prefix):
+        candidates.append(stored)
+    # Only full card art. A headshot is not a card graphic.
+    source = raw.get('card_image_url')
+    if isinstance(source, str):
+        candidates.append(source)
+    return list(dict.fromkeys(u for u in candidates if allowed_url(u)))
+
+def decode_picture(data):
+    with Image.open(BytesIO(data)) as im:
+        if im.width < 32 or im.height < 32 or im.width*im.height > 20_000_000:
+            raise ValueError('Invalid image dimensions')
+        im.load()
+        im = im.convert('RGBA')
+        im.thumbnail((1200, 1600), Image.Resampling.LANCZOS)
+        # Remove transparent padding so real artwork fills the available canvas.
+        bbox = im.getbbox()
+        if not bbox:
+            raise ValueError('Empty artwork')
+        return im.crop(bbox)
+
+def fetch_picture(url):
+    if not allowed_url(url):
+        raise ValueError('Unapproved artwork host')
+    cache = OUT / 'art-cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (hashlib.sha256(url.encode()).hexdigest()+'.png')
+    if path.exists():
+        try:
+            return decode_picture(path.read_bytes())
+        except Exception:
+            path.unlink(missing_ok=True)
+    req = Request(url, headers={'User-Agent':'EAFC-Studio/2.0','Accept':'image/*'})
+    with build_opener(NoRedirect).open(req, timeout=12) as response:
+        data = response.read(8_000_001)
+    if len(data) > 8_000_000:
+        raise ValueError('Artwork exceeds 8 MB')
+    im = decode_picture(data)  # R2 .webp objects can actually contain PNG bytes.
+    with tempfile.NamedTemporaryFile(dir=cache, suffix='.png', delete=False) as f:
+        temp = Path(f.name)
+    try:
+        im.save(temp)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return im
+
+def card_art(card):
+    errors = []
+    for url in art_candidates(card):
+        try:
+            return fetch_picture(url), url
+        except Exception as exc:
+            errors.append(f'{urlparse(url).hostname}: {type(exc).__name__}')
+            LOG.warning('Artwork download failed for card %s: %s', card['source_card_id'], errors[-1])
+    raise ValueError('No full card artwork available. Check R2 mirror URL/key and access. ' + '; '.join(errors))
+
+def site_logo():
+    try:
+        return fetch_picture(LOGO_URL)
+    except Exception:
+        LOG.warning('Site logo unavailable; using wordmark')
+        return None
+
+def stats_for(card):
+    raw = card.get('raw') or {}
+    fields = ('diving','handling','kicking','reflexes','speed','positioning') if card.get('primary_position') == 'GK' else ('pace','shooting','passing','dribbling','defending','physicality')
+    return [(k, int(raw[k])) for k in fields if isinstance(raw.get(k), (int,float)) and 0 <= raw[k] <= 99]
+
+def number(value):
+    return f'{int(value):,}'
+
+def scene(kind, headline, narration, **extra):
+    return dict(kind=kind, headline=headline, narration=narration, **extra)
+
+def plan(card, platform, format_name):
+    name = card['name']
+    rating = card.get('rating')
+    pos = card.get('primary_position') or ''
+    promo = card.get('squad') or card.get('rarity') or 'Ultimate Team'
+    stats = sorted(stats_for(card), key=lambda item:item[1], reverse=True)
+    bins, sales = card.get('bins', []), card.get('sales', [])
+    intro = f"{name}. {rating} rated{' at '+pos if pos else ''}. Here is what stands out." if rating is not None else f"{name}. Here is what stands out on this card."
+    result = [scene('hero', 'CARD SPOTLIGHT', intro)]
+    if stats:
+        spoken = ', '.join(f'{value} {key}' for key,value in stats[:3])
+        result.append(scene('stats','THE BIG NUMBERS', f'{spoken}. Those are the standout face stats.'))
+    if bins:
+        latest = bins[-1]
+        result.append(scene('bins','THE MARKET', f"On {latest['day'].strftime('%d %B')}, the {platform_label(platform)} daily median listing was {number(latest['median'])} coins.", data=bins))
+    elif sales:
+        latest = sales[-1]
+        result.append(scene('sales','RECORDED SALES', f"On {latest['day'].strftime('%d %B')}, the {platform_label(platform)} median recorded sale was {number(latest['median'])} coins.", data=sales))
+    else:
+        result.append(scene('missing','PRICE NOT CONFIRMED','No recent market sample for this card. Check the live listings before spending.'))
+    if format_name == 'long':
+        # Additional distinct editorial beats; no fake prices, predictions or performance claims.
+        raw = card.get('raw') or {}
+        profile = []
+        if raw.get('skill_moves'): profile.append(f"{raw['skill_moves']} star skills")
+        if raw.get('weak_foot'): profile.append(f"{raw['weak_foot']} star weak foot")
+        if raw.get('foot'): profile.append(f"{raw['foot']} preferred foot")
+        result.insert(2, scene('profile','PLAYER PROFILE',
+            (', '.join(profile)+'. ' if profile else '') +
+            'Check the positions and playstyles against the role you need. Face stats alone do not show every in-game attribute. A higher overall rating does not guarantee a better fit.'))
+        if stats:
+            weakest = stats[-1]
+            result.insert(3, scene('detail','THE TRADE-OFF', f"The lowest recorded face stat is {weakest[1]} {weakest[0]}. Compare the full set of attributes with your current player. Focus on the numbers that actually matter for the position, rather than just the overall rating."))
+        if len(bins)>1:
+            change = (bins[-1]['median']/bins[0]['median']-1)*100
+            result.append(scene('bins','PRICE MOVEMENT', f"Across the observed dates, the daily median listing moved {'up' if change>=0 else 'down'} {abs(change):.1f} percent. That is a historical comparison, not a prediction. There may be gaps in the captured market data.", data=bins))
+        if sales:
+            last=sales[-1]
+            result.append(scene('sales','WHAT ACTUALLY SOLD', f"The latest observed day contains {last['observations']} captured sales, with a median of {number(last['median'])} coins. These are sampled transactions, not the entire market. Listing prices and completed sales tell different stories.", data=sales))
+        else:
+            result.append(scene('missing','SALES NOT AVAILABLE','We do not have a recent completed sale sample for this selection. A listing is not proof of a sale. Check current listings and compare recent transactions before committing coins.'))
+        if not stats or len(bins)<2:
+            result.append(scene('profile','WHAT TO CHECK NEXT','Look at the current buy now price and compare several listings rather than relying on a single observation. For gameplay, check the detailed attributes, preferred foot and the roles that suit your formation.'))
+        result.append(scene('profile','BEFORE YOU BUY','Compare the alternatives in the same position. Remember the transfer market tax when evaluating a trade, and do not assume the next price will match the previous one. Build the decision around your own squad and budget.'))
+    result.append(scene('outro','BUY OR WAIT?', 'Would you buy this card or wait? Drop your verdict. Follow EAFC Live for more.'))
+    return result
+
+def custom_plan(title, subtitle, script):
+    sentences = re.split(r'(?<=[.!?])\s+', script.strip())
+    groups, current = [], ''
+    for sentence in sentences:
+        for start in range(0,len(sentence.split()),32):
+            part = ' '.join(sentence.split()[start:start+32])
+            if current and len((current+' '+part).split())>32:
+                groups.append(current); current=''
+            current = (current+' '+part).strip()
+    if current: groups.append(current)
+    return [scene('custom', title if i==0 else subtitle, g) for i,g in enumerate(groups)]
+
+@lru_cache(maxsize=128)
+def font(size, bold=True):
+    name = 'DejaVuSansCondensed-Bold.ttf' if bold else 'DejaVuSans.ttf'
+    return ImageFont.truetype(str(FONT_DIR/name), size)
+
+def fit(draw, value, size, width):
+    value = str(value)
+    while size>20 and draw.textlength(value,font=font(size))>width:
+        size-=2
+    return font(size)
+
+def text_at(d, xy, value, size, color='white', width=920, anchor='la'):
+    d.text(xy,str(value),font=fit(d,value,size,width),fill=color,anchor=anchor)
+
+def lines(d, value, width, size):
+    result=[]; current=''
+    for word in str(value).split():
+        test=(current+' '+word).strip()
+        if current and d.textlength(test,font=font(size))>width:
+            result.append(current); current=word
+        else: current=test
+    if current: result.append(current)
+    return result
+
+@lru_cache(maxsize=1)
+def background():
+    im=Image.new('RGB',(W,H))
+    # Soft teal radial lighting, angular editorial graphics.
+    a=np.zeros((H,W,3),dtype=np.uint8)
+    yy,xx=np.ogrid[:H,:W]
+    glow=np.maximum(0,1-np.sqrt(((xx-550)/850)**2+((yy-750)/1000)**2))
+    a[:,:,0]=8+glow*10; a[:,:,1]=16+glow*40; a[:,:,2]=23+glow*43
+    im=Image.fromarray(a); d=ImageDraw.Draw(im)
+    for x in range(-1200,1800,145):
+        d.line((x,1430,x+1050,380),fill='#19333d',width=2)
+    d.polygon([(0,0),(1080,0),(1080,160),(0,340)],fill='#0b1820')
+    d.polygon([(0,1480),(1080,1350),(1080,1920),(0,1920)],fill='#09141c')
+    return im
+
+def paste_art(im, art, center, bounds):
+    if art is None: return
+    pic=art.copy(); pic.thumbnail(bounds, Image.Resampling.LANCZOS)
+    # Upscale small R2 imagery with high quality resampling.
+    scale=min(bounds[0]/pic.width,bounds[1]/pic.height)
+    if scale>1: pic=pic.resize((round(pic.width*scale),round(pic.height*scale)),Image.Resampling.LANCZOS)
+    x=int(center[0]-pic.width/2); y=int(center[1]-pic.height/2)
+    im.paste(pic,(x,y),pic)
+
+def chart(d, data, kind, platform, phase=1.0):
+    vals=[float(r['median']) for r in data]
+    low, high=min(vals), max(vals)
+    pad=max((high-low)*.12, high*.015,1)
+    lower=max(0,low-pad); upper=high+pad
+    x0,x1,y0,y1=190,875,880,1240
+    for v in [lower,(lower+upper)/2,upper]:
+        y=round(y1-(v-lower)/(upper-lower)*(y1-y0))
+        d.line((x0,y,x1,y),fill='#36505b',width=2)
+        text_at(d,(175,y),number(v),28,MUTED,140,'rm')
+    span=max((data[-1]['day']-data[0]['day']).days,1)
+    pts=[(round(x0+(x1-x0)*(r['day']-data[0]['day']).days/span),
+          round(y1-(float(r['median'])-lower)/(upper-lower)*(y1-y0))) for r in data]
+    # Avoid interpolating across dates with missing observations.
+    reveal=x0+(x1-x0)*phase
+    for i in range(1,len(pts)):
+        a,b=pts[i-1],pts[i]
+        if a[0]<reveal and (data[i]['day']-data[i-1]['day']).days == 1:
+            t=min(1,(reveal-a[0])/max(1,b[0]-a[0]))
+            end=(round(a[0]+(b[0]-a[0])*t),round(a[1]+(b[1]-a[1])*t))
+            d.line((a,end),fill=ACCENT,width=9)
+    for x,y in pts:
+        if x<=reveal: d.ellipse((x-7,y-7,x+7,y+7),fill=ACCENT)
+    if pts[-1][0]<=reveal:
+        d.ellipse((pts[-1][0]-14,pts[-1][1]-14,pts[-1][0]+14,pts[-1][1]+14),outline='white',width=4)
+    text_at(d,(x0,1266),data[0]['day'].strftime('%d %b'),28,MUTED)
+    if len(data)>1: text_at(d,(x1,1266),data[-1]['day'].strftime('%d %b'),28,MUTED,200,'ra')
+    text_at(d,(80,1325),f"{platform_label(platform)}  •  DAILY MEDIAN {'LISTING' if kind=='bins' else 'RECORDED SALE'} (UTC)",30,MUTED,850)
+
+def frame(s, card, art, logo, platform, index, total, phase=1.0):
+    im=background().copy(); d=ImageDraw.Draw(im)
+    if logo is not None:
+        mark=logo.copy(); mark.thumbnail((74,74)); im.paste(mark,(64,76),mark)
+    text_at(d,(152 if logo is not None else 66,88),'EAFC.LIVE',48)
+    text_at(d,(915,99),f'FC{YEAR}  /  {platform_label(platform)}',30,ACCENT,350,'ra')
+    d.rectangle((65,177,915,183),fill='#37525c')
+    d.rectangle((65,177,65+850*(index+1)/total,183),fill=ACCENT)
+    text_at(d,(66,218),s['headline'].upper(),55,ACCENT,850)
+    kind=s['kind']; name=card['name'] if card else s['headline']
+    if kind in ('hero','outro','missing'):
+        text_at(d,(64,310),name,91,'white',850)
+        if card:
+            promo=card.get('squad') or card.get('rarity') or 'ULTIMATE TEAM'
+            text_at(d,(68,414),str(promo).upper(),37,MUTED,835)
+            paste_art(im,art,(500,900+int((1-phase)*55)),(780,940))
+        if kind=='missing':
+            d.rounded_rectangle((85,1300,915,1410),radius=25,fill='#19313d',outline=ACCENT,width=2)
+            text_at(d,(500,1355),'NO RECENT MARKET SAMPLE',41,'white',780,'mm')
+        elif kind=='outro': text_at(d,(500,1360),'BUY  /  WAIT',65,ACCENT,780,'mm')
+    elif kind in ('stats','detail','profile'):
+        text_at(d,(65,310),name,75,'white',850)
+        paste_art(im,art,(285,750),(470,650))
+        raw=card.get('raw') or {}
+        if kind=='profile':
+            entries=[('SKILLS',raw.get('skill_moves')),('WEAK FOOT',raw.get('weak_foot')),('FOOT',raw.get('foot')),('POSITION',card.get('primary_position'))]
+            entries=[(k,v) for k,v in entries if v is not None]
+        else:
+            entries=sorted(stats_for(card),key=lambda item:item[1],reverse=kind=='stats')[:4]
+        for i,(key,val) in enumerate(entries):
+            y=490+i*168
+            text_at(d,(550,y),key.upper(),31,MUTED,345)
+            text_at(d,(550,y+41),val,78,ACCENT if i==0 else 'white',345)
+            if isinstance(val,int) and kind!='profile':
+                d.rounded_rectangle((550,y+125,895,y+138),radius=6,fill='#334952')
+                d.rounded_rectangle((550,y+125,550+max(2,345*val/99*phase),y+138),radius=6,fill=ACCENT)
+        text_at(d,(67,1230), 'COMPARE THE FULL CARD',42,MUTED,850)
+    elif kind in ('bins','sales'):
+        data=s['data']; latest=data[-1]
+        paste_art(im,art,(780,515),(270,365))
+        text_at(d,(68,322),name,64,'white',600)
+        text_at(d,(68,452),number(latest['median']),112,ACCENT,550)
+        text_at(d,(72,585),'COINS  /  '+latest['day'].strftime('%d %b').upper(),36,MUTED,560)
+        if len(data)>1:
+            change=(latest['median']/data[0]['median']-1)*100
+            text_at(d,(69,685),f'{change:+.1f}%  SINCE {data[0]["day"].strftime("%d %b").upper()}',42,ACCENT if change>=0 else '#ff997f',790)
+        else: text_at(d,(69,685),'ONE OBSERVED DAY',38,MUTED)
+        chart(d,data,kind,platform,phase)
+    else:
+        y=460
+        for line in lines(d,s['headline'].upper(),850,104)[:5]:
+            text_at(d,(70,y),line,104,'white',850); y+=122
+        text_at(d,(70,1190),'EAFC.LIVE',55,ACCENT)
+    # Captions are added after camera motion, in social-video safe area.
+    d.rounded_rectangle((65,1455,915,1615),radius=24,fill='#091117',outline='#38515a',width=2)
+    text_at(d,(65,1670),'EAFC.LIVE',32,MUTED)
+    return im
+
+def caption_groups(text):
+    words=text.split()
+    # Keep 3–5 words where possible, no hanging single word at the end.
+    out=[]
+    while words:
+        count=4 if len(words)>5 else len(words)
+        if len(words)==6: count=3
+        out.append(' '.join(words[:count])); words=words[count:]
+    return out
+
+def caption_times(text, seconds):
+    groups=caption_groups(text)
+    weights=[max(1,sum(len(w.strip('.,!?')) for w in g.split())) for g in groups]
+    total=sum(weights); elapsed=0; result=[]
+    for g,w in zip(groups,weights):
+        end=elapsed+seconds*w/total
+        result.append((elapsed,end,g)); elapsed=end
+    return result
+
+def ass_time(seconds):
+    cs=max(0,round(seconds*100)); h,cs=divmod(cs,360000); m,cs=divmod(cs,6000); s,cs=divmod(cs,100)
+    return f'{h}:{m:02}:{s:02}.{cs:02}'
+
+def ass_file(path,text,seconds):
+    header="""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Caption,DejaVu Sans,52,&H0050FFAA,&H00FFFFFF,&H00101010,&H00101010,-1,0,0,0,100,100,0,0,1,2,0,5,70,170,0,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    events=[]
+    for start,end,group in caption_times(text,seconds):
+        # Prevent ASS override tags and newlines from custom input.
+        safe=group.replace('\\','/').replace('{','(').replace('}',')')
+        # Two compact lines only when necessary; scale unusually long groups to fit.
+        d=ImageDraw.Draw(Image.new('RGB',(1,1)))
+        size=52
+        while size>26 and d.textlength(safe,font=font(size))>785: size-=2
+        events.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Caption,,0,0,0,,{{\\pos(490,1535)\\fs{size}}}{safe}")
+    path.write_text(header+'\n'.join(events)+'\n',encoding='utf-8')
+
+def run(*args, cwd=None):
+    result=subprocess.run(args,cwd=cwd,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=900)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode(errors='replace')[-750:])
+ 
+def synthesize(text, speed):
+    global pipeline
+    from kokoro import KPipeline
+    if pipeline is None:
+        pipeline=KPipeline(lang_code='b',repo_id='hexgrad/Kokoro-82M',device='cpu')
+    chunks=[np.asarray(a,dtype=np.float32) for _,_,a in pipeline(text,voice='bm_george',speed=speed) if a is not None]
+    if not chunks: raise ValueError('No narration generated')
+    return np.concatenate(chunks)
+
+def write_wav(path, samples):
+    with wave.open(str(path),'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+        w.writeframes((np.clip(samples,-1,1)*32767).astype('<i2').tobytes())
+
+def render_video(target, scenes, card, art, logo, platform, format_name, status=lambda x:None, voice=synthesize):
+    """Preflight speech, then use FFmpeg motion + timed captions; one final audio mux."""
+    speed=1.13 if format_name=='short' else 1.0
+    tracks=[]
+    for i,s in enumerate(scenes):
+        status(f'Narration {i+1}/{len(scenes)}')
+        wav=voice(s['narration'],speed)
+        # Small natural beat at each cut. Frame-align audio to avoid concat drift.
+        frames=max(1,math.ceil((len(wav)+3600)/1000))
+        tracks.append(np.pad(wav,(0,frames*1000-len(wav))))
+    seconds=sum(map(len,tracks))/24000
+    if format_name=='long' and seconds<61:
+        raise ValueError(f'Narration is {seconds:.1f}s. Add original commentary to reach 61 seconds.')
+    if format_name=='short' and seconds>45:
+        raise ValueError(f'Short narration is {seconds:.1f}s. Shorten commentary or select long format.')
+    with tempfile.TemporaryDirectory() as temp:
+        p=Path(temp)
+        for i,(s,wav) in enumerate(zip(scenes,tracks)):
+            status(f'Animating scene {i+1}/{len(scenes)}')
+            count=len(wav)//1000
+            # Animate artwork entrance, stat bars and chart reveal at 8 fps,
+            # then hold the last pose under a continuous 24 fps camera move.
+            poses=min(7,max(2,math.ceil(count/3)))
+            for j in range(poses):
+                phase=1-(1-j/(poses-1))**2
+                frame(s,card,art,logo,platform,i,len(scenes),phase).save(p/f'pose-{j:02}.png')
+            ass_file(p/'caption.ass',s['narration'],len(wav)/24000-.15)
+            zoom="1.015+0.035*on/"+str(max(1,count-1)) if i%2==0 else "1.05-0.035*on/"+str(max(1,count-1))
+            vf=f"fps=24,tpad=stop_mode=clone:stop_duration={count/FPS:.3f},scale=1440:2560,zoompan=z='{zoom}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=24,setsar=1,ass=caption.ass,format=yuv420p"
+            run('ffmpeg','-v','error','-y','-filter_threads','2','-framerate','8','-i','pose-%02d.png','-vf',vf,
+                '-frames:v',str(count),'-c:v','libx264','-preset','veryfast','-crf','19','-threads','2',f'{i:03}.mp4',cwd=p)
+            for j in range(poses): (p/f'pose-{j:02}.png').unlink()
+        (p/'concat.txt').write_text(''.join(f"file '{i:03}.mp4'\n" for i in range(len(scenes))))
+        write_wav(p/'voice.wav',np.concatenate(tracks))
+        run('ffmpeg','-v','error','-y','-f','concat','-safe','0','-i','concat.txt','-i','voice.wav',
+            '-map','0:v:0','-map','1:a:0','-c:v','copy','-c:a','aac','-b:a','160k','-ar','48000',
+            '-movflags','+faststart',str(p/'final.mp4'),cwd=p)
+        # Atomic publication, even when OUTPUT_DIR is on a separate mount.
+        import shutil
+        partial=target.with_suffix('.part')
+        try:
+            shutil.copyfile(p/'final.mp4',partial)
+            partial.replace(target)
+        finally: partial.unlink(missing_ok=True)
+    return seconds
+
+PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>EAFC Studio</title>
+<style>
+:root{color-scheme:dark;--bg:#09141c;--panel:#14252e;--accent:#aaff50;--muted:#b4c9cb}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:white;font:16px system-ui}main{max-width:1140px;margin:auto;padding:28px 18px 70px}header{display:flex;align-items:center;gap:12px;margin-bottom:24px}header img{width:52px;height:52px}h1{margin:0;font-size:26px;letter-spacing:-1px}h2{font-size:21px;margin:26px 0 12px}small,.muted{color:var(--muted)}.panel,article{background:var(--panel);border:1px solid #30434d;border-radius:16px;padding:16px}form{margin:0}label{display:block;color:var(--muted);font-size:14px;margin:10px 0 5px}input,select,textarea,button{font:inherit;border-radius:8px;padding:11px;color:white;background:#0b1820;border:1px solid #42606c;width:100%;min-width:0}button{background:var(--accent);color:#101b12;font-weight:750;border:none;cursor:pointer;margin-top:10px}a{color:var(--accent)}.controls{display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:10px;align-items:end}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}.card img{height:210px;width:100%;object-fit:contain;display:block}.card h3{margin:10px 0 3px;font-size:18px}.card p{margin:4px 0;font-size:14px}.story{display:grid;grid-template-columns: repeat(auto-fill,minmax(225px,1fr));gap:14px}.story img{width:100%;height:auto;border-radius:10px;display:block}.story textarea{margin-top:8px;min-height:128px}.notice{padding:12px;border:1px solid #fed38b;border-radius:8px;background:#352b20;margin:10px 0}.job{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid #30434d}video{max-width:100%;width:290px;display:block;margin-top:10px}.wide{max-width:480px}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}@media(max-width:650px){.controls{grid-template-columns:1fr 1fr}.controls div:first-child{grid-column:span 2}.controls button{grid-column:span 2}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:10px}.card img{height:165px}}
+</style></head><body><main>
+<header><img src="{{url_for('brand_logo')}}" alt="" onerror="this.hidden=true"><div><h1>EAFC<span style="color:var(--accent)">.STUDIO</span></h1><small>FC{{year}} · Local video production</small></div></header>
+{% if error %}<div class=notice>{{error}}</div>{% endif %}
+{% if preview %}
+<a href="{{url_for('home',q=q,platform=preview.platform,format=preview.format)}}">← Back to library</a>
+<h2>{{preview.title}}</h2><p class=muted>{{preview.format|capitalize}} · {{preview.platform|upper}} · {{preview.scenes|length}} scenes · {{preview.words}} words</p>
+{% if preview.art_url %}<p>Card artwork verified · {{preview.art_url}}</p>{% endif %}
+<p class=muted>Preview the actual render layouts and edit the narration for each scene. Captions use compact phrases and are timed to the generated voice. Preview images show the layout before animation.</p>
+<form method=post action="{{url_for('render_submit')}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=preview_id value="{{preview.id}}">
+<div class=story>{% for s in preview.scenes %}<article><img src="{{url_for('preview_image',preview_id=preview.id,index=loop.index0)}}" alt="{{s.headline}}"><label for="scene{{loop.index0}}">{{s.headline}}</label><textarea id="scene{{loop.index0}}" name="narration" maxlength=850 required>{{s.narration}}</textarea></article>{% endfor %}</div>
+<button type=submit>Render {{'61+ second' if preview.format=='long' else 'short'}} video</button></form>
+{% else %}
+<form class="panel controls" method=get><div><label for=q>Search cards</label><input id=q name=q value="{{q}}" placeholder="Player or promo"></div><div><label for=market>Market</label><select id=market name=platform><option value=ps5 {{'selected' if platform=='ps5'}}>Console</option><option value=pc {{'selected' if platform=='pc'}}>PC</option></select></div><div><label for=format>Video length</label><select id=format name=format><option value=short {{'selected' if format=='short'}}>Short (typically 15–45s)</option><option value=long {{'selected' if format=='long'}}>Long (61+s)</option></select></div><button>Search / apply</button></form>
+<h2>Card library</h2>
+{% if not cards and not error %}<p>No eligible cards found for FC{{year}}.</p>{% endif %}
+<div class=grid>{% for c in cards %}<article class=card>{% if c.thumb %}<img loading=lazy src="{{c.thumb}}" alt="{{c.name}} card" onerror="this.hidden=true">{% endif %}<h3>{{c.name}} · {{c.rating or '—'}}</h3><p>{{c.primary_position or ''}} · {{c.squad or c.rarity or 'Ultimate Team'}}</p><small>{{c.released_at.strftime('%d %b %Y') if c.released_at else 'Release date unverified'}}</small>
+<form method=post action="{{url_for('preview_submit')}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=q value="{{q}}"><input type=hidden name=platform value="{{platform}}"><input type=hidden name=format value="{{format}}"><input type=hidden name=card_id value="{{c.source_card_id}}"><button>Preview video</button></form></article>{% endfor %}</div>
+<h2>Custom commentary</h2><form class=panel method=post action="{{url_for('preview_submit')}}"><input type=hidden name=token value="{{token}}"><input type=hidden name=platform value="{{platform}}"><input type=hidden name=format value="{{format}}"><label>Headline</label><input name=title required maxlength=75><label>Topic</label><input name=subtitle required maxlength=100><label>Narration (short: 35–90 words; long: 160–280 words)</label><textarea name=script rows=5 required maxlength=2500></textarea><button>Preview custom video</button></form>
+{% endif %}
+<h2>Render queue</h2><div class=panel>{% for id,status in jobs.items() %}<div class=job><strong>{{id[:8]}}</strong><span>{{status}}</span>{% if status=='Ready' %}<a href="{{url_for('video',filename=id+'.mp4',download=1)}}">Download</a>{% endif %}</div>{% else %}<span class=muted>No jobs in this session.</span>{% endfor %}<p><a href="{{url_for('home',q=q,platform=platform,format=format)}}">Refresh queue</a></p></div>
+<h2>Saved videos</h2><div class=panel>{% for file in videos %}<div class=job><span>{{file}}</span><a href="{{url_for('video',filename=file)}}">Watch</a><a href="{{url_for('video',filename=file,download=1)}}">Download</a></div>{% else %}<span class=muted>No saved videos yet.</span>{% endfor %}</div>
+</main></body></html>"""
+
+def create_app():
+    from flask import Flask, request, render_template_string, send_from_directory, abort, redirect, url_for, send_file
+    app=Flask(__name__)
+    app.config['MAX_CONTENT_LENGTH']=32768
+    password=os.environ['STUDIO_PASSWORD']
+    if not password: raise ValueError('STUDIO_PASSWORD must not be empty')
+    token=secrets.token_urlsafe(32)
+    previews={}
+    preview_lock=threading.Lock()
+    OUT.mkdir(parents=True,exist_ok=True)
+
+    def auth(fn):
+        @wraps(fn)
+        def wrapped(*a,**kw):
+            creds=request.authorization
+            if not creds or not secrets.compare_digest((creds.password or '').encode(),password.encode()):
+                return 'Authentication required',401,{'WWW-Authenticate':'Basic realm="EAFC Studio"'}
+            return fn(*a,**kw)
+        return wrapped
+
+    def verify():
+        if not secrets.compare_digest(request.form.get('token','').encode(),token.encode()): abort(403)
+
+    def options(values):
+        platform=values.get('platform',DEFAULT_PLATFORM)
+        fmt=values.get('format','short')
+        if platform not in ('ps5','pc') or fmt not in ('short','long'): abort(400)
+        return platform,fmt
+
+    def page(data=None,error=None,preview=None,platform=DEFAULT_PLATFORM,fmt='short',q=''):
+        return render_template_string(PAGE,cards=data or [],error=error,preview=preview,
+            platform=platform,format=fmt,q=q,year=YEAR,token=token,jobs=dict(jobs),
+            videos=sorted((p.name for p in OUT.glob('*.mp4')),reverse=True))
+
+    def get_preview(id):
+        with preview_lock:
+            p=previews.get(id)
+            if not p or (datetime.now(timezone.utc)-p['created']).total_seconds()>3600: abort(404,'Preview expired. Create a new preview.')
+            return p
+
+    @app.get('/')
+    @auth
+    def home():
+        platform,fmt=options(request.args); q=request.args.get('q','')[:100]
+        try:
+            data=cards(q)
+            for c in data:
+                candidates=art_candidates(c)
+                c['thumb']=candidates[0] if candidates else None
+            return page(data,platform=platform,fmt=fmt,q=q)
+        except Exception:
+            LOG.exception('Card library lookup failed')
+            return page(error='Database unavailable; check connection and schema.',platform=platform,fmt=fmt,q=q)
+
+    @app.post('/preview')
+    @auth
+    def preview_submit():
+        verify(); platform,fmt=options(request.form); q=request.form.get('q','')[:100]
+        try:
+            card=art=art_url=None
+            if request.form.get('card_id'):
+                matches=cards(card_id=int(request.form['card_id']))
+                if not matches: raise ValueError('Card not found')
+                card=matches[0]
+                art,art_url=card_art(card)
+                for key,sales in [('bins',False),('sales',True)]:
+                    try: card[key]=history(card,platform,sales)
+                    except Exception:
+                        LOG.exception('Market history lookup failed: %s', key)
+                        card[key]=[]
+                scenes=plan(card,platform,fmt)
+                title=card['name']
+            else:
+                title=request.form.get('title','').strip(); subtitle=request.form.get('subtitle','').strip(); script=request.form.get('script','').strip()
+                count=len(script.split())
+                if not title or len(title)>75 or not subtitle or len(subtitle)>100 or len(script)>2500 or not ((35<=count<=90) if fmt=='short' else (160<=count<=280)):
+                    raise ValueError('Check headline, topic and narration length for the selected format.')
+                scenes=custom_plan(title,subtitle,script)
+            id=uuid.uuid4().hex
+            p=dict(id=id,title=title,scenes=scenes,card=card,art=art,art_url=art_url,logo=site_logo(),
+                platform=platform,format=fmt,created=datetime.now(timezone.utc),q=q,
+                words=sum(len(s['narration'].split()) for s in scenes))
+            with preview_lock:
+                while len(previews)>=6: previews.pop(next(iter(previews)))
+                previews[id]=p
+            return redirect(url_for('preview_page',preview_id=id))
+        except Exception as exc:
+            LOG.exception('Preview preparation failed')
+            return page(error=str(exc)[:280] if isinstance(exc,ValueError) else 'Could not prepare preview; check database and service logs.',platform=platform,fmt=fmt,q=q),422
+
+    @app.get('/preview/<preview_id>')
+    @auth
+    def preview_page(preview_id):
+        p=get_preview(preview_id)
+        return page(preview=p,platform=p['platform'],fmt=p['format'],q=p['q'])
+
+    @app.get('/preview/<preview_id>/<int:index>.jpg')
+    @auth
+    def preview_image(preview_id,index):
+        p=get_preview(preview_id)
+        if not 0<=index<len(p['scenes']): abort(404)
+        s=p['scenes'][index]
+        im=frame(s,p['card'],p['art'],p['logo'],p['platform'],index,len(p['scenes']))
+        d=ImageDraw.Draw(im); groups=caption_groups(s['narration'])
+        if groups: text_at(d,(490,1535),groups[0],52,ACCENT,785,'mm')
+        im.thumbnail((540,960),Image.Resampling.LANCZOS)
+        output=BytesIO(); im.save(output,format='JPEG',quality=88); output.seek(0)
+        return send_file(output,mimetype='image/jpeg',max_age=0)
+
+    @app.post('/render')
+    @auth
+    def render_submit():
+        verify()
+        p=get_preview(request.form.get('preview_id',''))
+        narrations=request.form.getlist('narration')
+        if len(narrations)!=len(p['scenes']) or any(not s.strip() or len(s)>850 for s in narrations): abort(400,'Check scene narration')
+        words=sum(len(s.split()) for s in narrations)
+        if not ((30<=words<=105) if p['format']=='short' else (145<=words<=300)):
+            abort(400,'Short format requires 30–105 words; long format requires 145–300 words.')
+        scenes=[{**s,'narration':n.strip()} for s,n in zip(p['scenes'],narrations)]
+        if not lock.acquire(blocking=False): abort(409,'A render is already running. Try again when it completes.')
+        job=uuid.uuid4().hex; jobs[job]='Queued'
+        def work():
+            try:
+                duration=render_video(OUT/(job+'.mp4'),scenes,p['card'],p['art'],p['logo'],p['platform'],p['format'],
+                                      status=lambda s:jobs.__setitem__(job,s))
+                (OUT/(job+'.json')).write_text(json.dumps(dict(title=p['title'],duration=duration,
+                    format=p['format'],platform=p['platform'],artwork=p['art_url'],scenes=[{k:v for k,v in s.items() if k!='data'} for s in scenes]),ensure_ascii=False))
+                jobs[job]='Ready'
+            except Exception as exc:
+                LOG.exception('Render failed')
+                jobs[job]='Failed: '+str(exc)[:280]
+            finally: lock.release()
+        try: threading.Thread(target=work,daemon=True).start()
+        except Exception:
+            lock.release(); jobs[job]='Failed to start'; raise
+        return redirect(url_for('home',q=p['q'],platform=p['platform'],format=p['format']))
+
+    @app.get('/brand-logo')
+    @auth
+    def brand_logo():
         logo=site_logo()
-        words=script.split()
-        blocks=[' '.join(words[i:i+8]) for i in range(0,len(words),8)]
-        with tempfile.TemporaryDirectory() as tmp:
-            p=Path(tmp); segments=[]; duration=0
-            for i, block in enumerate(blocks):
-                audio=[np.asarray(a) for _,_,a in pipeline(block,voice='bm_george',speed=1.0) if a is not None]
-                if not audio: raise ValueError('No narration generated')
-                wav=np.concatenate(audio); seconds=len(wav)/24000
-                duration+=seconds
-                sf.write(p/'voice.wav',wav,24000)
-                jobs[job]=f'Rendering scene {i+1}/{len(blocks)}'
-                frame(p/'scene.png',title,subtitle,block,i,len(blocks),card,art,logo)
-                seg=p/f'{i:03}.mp4'
-                run('ffmpeg','-y','-loop','1','-i',str(p/'scene.png'),'-i',str(p/'voice.wav'),
-                    '-vf',"fps=24,format=yuv420p",
-                    '-c:v','libx264','-preset','veryfast','-threads','2','-c:a','aac','-ar','48000','-ac','2','-shortest',str(seg))
-                segments.append(seg)
-            if duration<61: raise ValueError(f'Narration is only {duration:.0f}s; expand script for a 61+ second video.')
-            listing=p/'concat.txt'
-            listing.write_text(''.join("file '"+str(s)+"'\n" for s in segments))
-            target=OUT/(job+'.mp4')
-            run('ffmpeg','-y','-f','concat','-safe','0','-i',str(listing),'-c','copy','-movflags','+faststart',str(target))
-            (OUT/(job+'.json')).write_text(json.dumps({'title':title,'script':script,'duration':duration}))
-        jobs[job]='Ready'
-    except Exception as exc:
-        app.logger.exception('Render failed')
-        jobs[job]='Failed: '+str(exc)[:300]
-    finally: lock.release()
+        if logo is None: abort(404)
+        output=BytesIO(); logo.save(output,format='PNG'); output.seek(0)
+        return send_file(output,mimetype='image/png',max_age=86400)
 
-PAGE="""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>EAFC Studio</title>
-<style>body{background:#101216;color:#eee;font:16px system-ui;max-width:850px;margin:30px auto;padding:15px}h1{color:#ff761c}article,form{background:#20242d;padding:18px;border-radius:12px;margin:12px 0}input,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin:7px 0;background:#101216;color:white;border:1px solid #555;border-radius:6px}button{background:#ff761c;color:#111;font-weight:bold}a{color:#ffb36d}</style>
-<h1 style="display:flex;align-items:center;gap:14px"><img src="/brand-logo" width="56" height="56" alt="" onerror="this.style.display='none'">EAFC.STUDIO</h1><p>FC{{year}} · Card library · Local rendering</p>
-<form method=get><input name=q placeholder='Search player or promo' value='{{request.args.get("q", "")}}'><button>Search cards</button></form>{% if error %}<p>{{error}}</p>{% endif %}
-{% if not cards and not error %}<p>No eligible cards found for FC{{year}}. Check GAME_YEAR.</p>{% endif %}{% for c in cards %}<article>{% if c.raw.card_image_stored_url %}<img loading='lazy' src='{{c.raw.card_image_stored_url}}' alt='' style='width:100px;float:right;margin:0 0 8px 12px' onerror="this.style.display='none'">{% endif %}<b>{{c.name}} · {{c.rating}} · {{c.primary_position}}</b><p>{{c.squad or c.rarity}} · {{c.released_at or 'Release date unknown'}} · First detected {{c.raw.first_seen_at}}</p><p>PAC {{c.pace}} / SHO {{c.shooting}} / PAS {{c.passing}} / DRI {{c.dribbling}} / DEF {{c.defending}} / PHY {{c.physicality}}</p><form method=post action='/render'><input type=hidden name=token value='{{token}}'><input type=hidden name=card_id value='{{c.source_card_id}}'><input type=hidden name=q value='{{request.args.get("q", "")}}'><button>Generate card breakdown</button></form></article>{% endfor %}
-<form method=post action="/render"><input type=hidden name=token value="{{token}}"><label>Headline</label><input name=title required maxlength=75 placeholder="TOTY release watch"><label>Card / promo facts</label><input name=subtitle required maxlength=140><label>Original commentary (aim for 170–210 words; check facts)</label><textarea name=script required rows=12 maxlength=2500></textarea><button>Render video</button></form>
-<h2>Render queue</h2>{% for id,status in jobs.items() %}<p>{{id[:8]}} · {{status}} {% if status=='Ready' %}<a href="/video/{{id}}.mp4">Download</a>{% endif %}</p>{% endfor %}
-<h2>Saved videos</h2>{% for file in videos %}<p><a href="/video/{{file}}">{{file}}</a></p>{% endfor %}<a href="/">Refresh</a>"""
-TOKEN=secrets.token_urlsafe(32)
-@app.get('/')
-@auth
-def home():
-    error=None
-    try: data=cards(request.args.get('q','')[:100])
-    except Exception: app.logger.exception('Database read failed'); data=[]; error='Database unavailable; check connection and schema.'
-    return render_template_string(PAGE,cards=data,year=YEAR,error=error,token=TOKEN,jobs=dict(jobs),videos=sorted(p.name for p in OUT.glob('*.mp4')))
+    @app.get('/video/<filename>')
+    @auth
+    def video(filename):
+        if not re.fullmatch(r'[a-f0-9]{32}\.mp4',filename): abort(404)
+        return send_from_directory(OUT,filename,as_attachment=request.args.get('download')=='1')
 
-@app.post('/render')
-@auth
-def submit():
-    if not secrets.compare_digest(request.form.get('token',''),TOKEN): abort(403)
-    title=request.form.get('title','').strip(); subtitle=request.form.get('subtitle','').strip(); script=request.form.get('script','').strip()
-    card=None
-    if request.form.get('card_id'):
-        card=next((c for c in cards(request.form.get('q','')[:100]) if str(c['source_card_id'])==request.form['card_id']),None)
-        if not card: abort(404)
-        try: card['sales']=sales_data(card)
-        except Exception: app.logger.exception('Sales lookup failed'); card['sales']=[]
-        try: card['bins']=bin_data(card)
-        except Exception: app.logger.exception('BIN lookup failed'); card['bins']=[]
-        title=(str(card['name'])+' | Card breakdown')[:75]; subtitle=str(card['squad'] or card['rarity'] or 'Ultimate Team')[:140]; script=auto_script(card)
-    if not (0<len(title)<=75 and 0<len(subtitle)<=140 and 130<=len(script.split())<=280 and len(script)<=2500): abort(400,'Check headline and script length')
-    if not lock.acquire(blocking=False): abort(409,'Render already running')
-    job=uuid.uuid4().hex; jobs[job]='Rendering'
-    threading.Thread(target=render,args=(job,title,subtitle,script,card),daemon=True).start()
-    return redirect('/')
-
-@app.get('/brand-logo')
-@auth
-def brand_logo():
-    if site_logo() is None: abort(404)
-    return send_from_directory(OUT,'brand-logo-512.png',max_age=86400)
-
-@app.get('/video/<filename>')
-@auth
-def video(filename):
-    if not filename.endswith('.mp4'): abort(404)
-    return send_from_directory(OUT,filename,as_attachment=True)
+    return app
 
 if __name__=='__main__':
     from gunicorn.app.base import BaseApplication
+    app=create_app()
     class Server(BaseApplication):
         def load_config(self):
             for k,v in {'bind':'0.0.0.0:8080','workers':1,'threads':4,'timeout':120}.items(): self.cfg.set(k,v)
