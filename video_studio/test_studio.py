@@ -1,0 +1,96 @@
+"""Run with python -m unittest discover -s video_studio -v.
+FFmpeg smoke test uses deterministic audio, not Kokoro or a production database.
+"""
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+from unittest.mock import patch
+import json
+import subprocess
+import shutil
+
+import numpy as np
+from PIL import Image, ImageDraw
+import studio
+
+
+def sample():
+    return {'source_card_id':84129044,'name':'Gordon','rating':87,'primary_position':'LW',
+            'squad':'Special', 'raw':{'card_image_stored_key':f'fc{studio.YEAR}/futgg-card-images/84129044/dd5d2e821a51e75c.webp',
+            'pace':94,'shooting':84,'passing':82,'dribbling':88,'defending':56,'physicality':76},
+            'bins':[{'day':date(2026,12,14)+timedelta(days=i),'median':v,'observations':30}
+                    for i,v in enumerate([22000,24000,20500,21000])], 'sales':[]}
+
+
+class StudioTests(unittest.TestCase):
+    def test_mirror_key_and_season(self):
+        c=sample()
+        self.assertEqual(studio.art_candidates(c),[studio.R2+'/'+c['raw']['card_image_stored_key']])
+        c['raw']['card_image_stored_key']='fc26/futgg-card-images/0/dd5d2e821a51e75c.webp'
+        c['raw']['card_image_url']='https://example.invalid/card.webp'
+        c['raw']['player_image_url']='https://fut.gg/face.png'
+        self.assertEqual(studio.art_candidates(c),[])
+        with self.assertRaisesRegex(ValueError,'No full card artwork'):
+            studio.card_art(c)
+        self.assertFalse(studio.allowed_url('https://fut.gg.evil.invalid/art'))
+        self.assertFalse(studio.allowed_url('https://fut.gg:1234/art'))
+
+    def test_decode_png_disguised_as_webp(self):
+        from io import BytesIO
+        buf=BytesIO()
+        im=Image.new('RGBA',(100,150),(0,0,0,0))
+        ImageDraw.Draw(im).rectangle((10,15,89,134),fill='gold')
+        im.save(buf,format='PNG')
+        self.assertEqual(studio.decode_picture(buf.getvalue()).size,(80,120))
+
+    def test_market_isolation(self):
+        from unittest.mock import MagicMock
+        conn=MagicMock()
+        with patch.object(studio,'db_connect',return_value=conn):
+            studio.history(sample(),'pc')
+            args=conn.__enter__.return_value.execute.call_args.args
+            self.assertIn('FROM futbot_pc_bin_history',args[0]); self.assertEqual(args[1][-1],'pc')
+            studio.history(sample(),'ps5')
+            args=conn.__enter__.return_value.execute.call_args.args
+            self.assertIn('FROM futgg_bin_history',args[0]); self.assertEqual(args[1][-1],'ps5')
+            studio.history(sample(),'pc',sales=True)
+            self.assertIn('FROM futgg_sales_history',conn.__enter__.return_value.execute.call_args.args[0])
+
+    def test_plans_and_captions(self):
+        short=studio.plan(sample(),'pc','short')
+        self.assertEqual([s['kind'] for s in short],['hero','stats','bins','outro'])
+        self.assertIn('PC',short[2]['narration'])
+        long=studio.plan(sample(),'ps5','long')
+        self.assertGreaterEqual(sum(len(s['narration'].split()) for s in long),160)
+        c=sample(); c['bins']=[]
+        self.assertIn('missing',[s['kind'] for s in studio.plan(c,'ps5','short')])
+        text='One two three four five six seven eight nine ten eleven'
+        groups=studio.caption_groups(text)
+        self.assertEqual(' '.join(groups),text)
+        self.assertTrue(all(3<=len(g.split())<=5 for g in groups))
+        self.assertAlmostEqual(studio.caption_times(text,9)[-1][1],9)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg unavailable')
+    def test_render_smoke(self):
+        card=sample()
+        # Fixture only; live R2 retrieval is verified separately.
+        art=Image.new('RGBA',(350,500),'#ca8f32')
+        scenes=studio.plan(card,'pc','short')
+        def voice(text,speed):
+            return np.zeros(12000,dtype=np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'smoke.mp4'
+            duration=studio.render_video(path,scenes,card,art,None,'pc','short',voice=voice)
+            out=subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(path)])
+            streams=json.loads(out)['streams']
+            self.assertEqual((streams[0]['codec_name'],streams[0]['width'],streams[0]['height']),('h264',1080,1920))
+            self.assertEqual(streams[1]['codec_name'],'aac')
+            self.assertAlmostEqual(float(streams[0]['duration']),duration,places=2)
+            self.assertAlmostEqual(float(streams[1]['duration']),duration,places=2)
+            with self.assertRaisesRegex(ValueError,'reach 61 seconds'):
+                studio.render_video(path,scenes,card,art,None,'pc','long',voice=voice)
+
+
+if __name__=='__main__':
+    unittest.main()
