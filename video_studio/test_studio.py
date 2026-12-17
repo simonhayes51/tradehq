@@ -9,6 +9,8 @@ from unittest.mock import patch
 import json
 import subprocess
 import shutil
+import os
+import re
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -70,6 +72,45 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(' '.join(groups),text)
         self.assertTrue(all(3<=len(g.split())<=5 for g in groups))
         self.assertAlmostEqual(studio.caption_times(text,9)[-1][1],9)
+
+    def test_authenticated_storyboard(self):
+        try:
+            import flask
+        except ImportError:
+            self.skipTest('Flask unavailable')
+        card=sample()
+        art=Image.new('RGBA',(350,500),'gold')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{'STUDIO_PASSWORD':'test-secret'}), patch.object(studio,'OUT',Path(tmp)), patch.object(studio,'cards',return_value=[card]), patch.object(studio,'card_art',return_value=(art,studio.art_candidates(card)[0])), patch.object(studio,'history',side_effect=[card['bins'],[]]), patch.object(studio,'site_logo',return_value=None):
+            app=studio.create_app()
+            app.testing=True
+            client=app.test_client()
+            auth=('studio','test-secret')
+            self.assertEqual(client.get('/').status_code,401)
+            response=client.get('/',auth=auth)
+            self.assertEqual(response.status_code,200)
+            token=re.search(rb'name=token value="([^"]+)"',response.data).group(1).decode()
+            self.assertEqual(client.post('/preview',auth=auth,data={'token':'wrong'}).status_code,403)
+            response=client.post('/preview',auth=auth,data={'token':token,'card_id':str(card['source_card_id']),'platform':'pc','format':'short'},follow_redirects=True)
+            self.assertEqual(response.status_code,200)
+            self.assertIn(b'Card artwork verified',response.data)
+            url=re.search(rb'<img src="(/preview/[^"]+\.jpg)"',response.data).group(1).decode()
+            self.assertEqual(client.get(url,auth=auth).content_type,'image/jpeg')
+            self.assertEqual(client.get(url).status_code,401)
+            preview_id=re.search(rb'name=preview_id value="([^"]+)"',response.data).group(1).decode()
+            narration=[item['narration'] for item in studio.plan(card,'pc','short')]
+            self.assertEqual(client.post('/render',auth=auth,data={'token':token,'preview_id':preview_id,'narration':[]}).status_code,400)
+            class ImmediateThread:
+                def __init__(self,target,daemon): self.target=target
+                def start(self): self.target()
+            def fake_render(target,scenes,*args,**kwargs):
+                target.write_bytes(b'fixture')
+                self.assertEqual(scenes[0]['narration'],narration[0])
+                return 25
+            with patch.object(studio.threading,'Thread',ImmediateThread),patch.object(studio,'render_video',side_effect=fake_render):
+                response=client.post('/render',auth=auth,data={'token':token,'preview_id':preview_id,'narration':narration})
+                self.assertEqual(response.status_code,302)
+                self.assertEqual(len(list(Path(tmp).glob('*.mp4'))),1)
+                self.assertEqual(len(list(Path(tmp).glob('*.json'))),1)
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg unavailable')
     def test_render_smoke(self):
