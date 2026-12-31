@@ -100,19 +100,19 @@ describe("public personal pricing", () => {
     billingPlans.value = {
       data: {
         plans: {
-          monthly: { configured: true, price_display: "£4.99/month" },
-          season: { configured: true, price_display: "£29/season" },
+          fc27_pass: { configured: true, price_display: "£3" },
         },
       },
     };
     renderSite();
     const pricing = document.getElementById("pricing");
-    expect(within(pricing).getByText("£4.99/month")).toBeInTheDocument();
-    expect(within(pricing).getByText("or £29/season")).toBeInTheDocument();
+    expect(within(pricing).getByText("£3")).toBeInTheDocument();
+    expect(within(pricing).getByText("one payment")).toBeInTheDocument();
+    expect(within(pricing).getByText(/No subscription or renewal/)).toBeInTheDocument();
   });
 
   it("never invents a personal Elite price when Stripe pricing is unavailable", () => {
-    billingPlans.value = { data: { plans: { monthly: { configured: false } }, any_configured: false } };
+    billingPlans.value = { data: { plans: { fc27_pass: { configured: false } }, any_configured: false } };
     renderSite();
     const personal = document.querySelector(".pub-personal-pricing");
     expect(within(personal).getByText("Pricing unavailable")).toBeInTheDocument();
@@ -120,9 +120,9 @@ describe("public personal pricing", () => {
   });
 
   it("sends a signed-out Elite prospect through free signup first and returns them to billing", () => {
-    billingPlans.value = { data: { plans: { monthly: { configured: true, price_display: "£3/month" } } } };
+    billingPlans.value = { data: { plans: { fc27_pass: { configured: true, price_display: "£3" } } } };
     renderSite();
-    const elite = screen.getByRole("link", { name: "Create account for Elite" });
+    const elite = screen.getByRole("link", { name: "Get FC27 Season Pass" });
     expect(elite.getAttribute("href")).toMatch(/^https:\/\/app\.eafc\.live\/#\/signup\?from=/);
     expect(decodeURIComponent(elite.getAttribute("href"))).toContain("/billing?unlock=elite");
   });

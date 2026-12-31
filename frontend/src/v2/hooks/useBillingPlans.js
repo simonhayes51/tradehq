@@ -33,7 +33,7 @@ export function useBillingPlans() {
  * unreachable: a made-up price is worse than no price, and every caller
  * here renders "Pricing unavailable" instead of inventing one.
  */
-export function headlinePrice(plans, cycle = "monthly") {
+export function headlinePrice(plans, cycle = "fc27_pass") {
   const plan = plans?.plans?.[cycle];
   if (!plan?.configured || !plan.price_display) return null;
   return plan.price_display;

@@ -58,7 +58,7 @@ export default function Signup() {
   const from = searchParams.get("from");
   const oauthError = searchParams.get("error");
   const { data: plans } = useBillingPlans();
-  const elitePrice = headlinePrice(plans, "monthly");
+  const elitePrice = headlinePrice(plans);
 
   useEffect(() => {
     trackOnce(EVENTS.SIGNUP_VIEWED, { surface: from ? "gated" : "direct" }, from || "direct");
@@ -140,7 +140,8 @@ export default function Signup() {
 
         <details className="signup-compare">
           <summary>What do I get if I upgrade later?</summary>
-          <PlanComparison elitePrice={elitePrice} />
+          <PlanComparison elitePrice={elitePrice ? `${elitePrice} one payment` : null} />
+          <p className="signup-compare-note">The FC27 Season Pass gives you Elite access through 31 August 2027. No automatic renewal.</p>
           <p className="signup-compare-note">
             You never have to. Free stays free — it isn't a trial and it doesn't expire.
           </p>

@@ -35,12 +35,14 @@ export default function Terms() {
         we authenticate you through Discord and never see or store your Discord password.
       </p>
 
-      <h2>Elite subscription</h2>
+      <h2>Elite FC27 Season Pass</h2>
       <p>
-        Current Elite prices, billing periods and any promotional trial that applies are shown on
-        the Billing page and again in Stripe before you confirm a subscription. Those live checkout
-        details are the price and terms that apply to your purchase.
+        New personal Elite access is sold as a one-off FC27 Season Pass. It provides Elite access
+        through 31 August 2027 and does not automatically renew or include future game editions.
+        The price is shown on the Billing page and confirmed in Stripe before you pay.
       </p>
+      <h2>Existing Elite subscriptions</h2>
+      <p>Existing recurring subscriptions retain their original terms until they are cancelled.</p>
       <ul>
         <li>You can cancel at any time from the Billing page.</li>
         <li>If your checkout includes a free trial, the subscription renews into the selected paid plan when the trial ends unless you cancel before the end of the trial.</li>
@@ -63,7 +65,7 @@ export default function Terms() {
       <h2>Discord Server Feed subscriptions</h2>
       <p>
         A Discord Server Feed subscription belongs to the Discord server it is purchased for and
-        is separate from a personal Elite subscription. The available Server Feed plan, posting
+        is separate from personal Elite access. The available Server Feed plan, posting
         allowance and price are shown during setup and in Stripe before payment is confirmed.
       </p>
 

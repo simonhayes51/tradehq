@@ -17,7 +17,7 @@ const auth = vi.hoisted(() => ({ value: { isAuthenticated: true } }));
 vi.mock("../../../context/AuthContext", () => ({ useAuth: () => auth.value }));
 vi.mock("../../hooks/useBillingPlans", async (importOriginal) => ({
   ...(await importOriginal()),
-  useBillingPlans: () => ({ data: { plans: { monthly: { configured: true, price_display: "£3/month" } } } }),
+  useBillingPlans: () => ({ data: { plans: { fc27_pass: { configured: true, price_display: "£3" } } } }),
 }));
 vi.mock("../../../lib/analytics", async (importOriginal) => ({
   ...(await importOriginal()),

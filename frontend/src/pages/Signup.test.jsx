@@ -15,7 +15,7 @@ vi.mock("../context/AuthContext", () => ({ useAuth: () => auth.value }));
 
 vi.mock("../v2/hooks/useBillingPlans", async (importOriginal) => ({
   ...(await importOriginal()),
-  useBillingPlans: () => ({ data: { plans: { monthly: { configured: true, price_display: "£3/month" } } } }),
+  useBillingPlans: () => ({ data: { plans: { fc27_pass: { configured: true, price_display: "£3" } } } }),
 }));
 
 const tracked = vi.hoisted(() => ({ calls: [] }));

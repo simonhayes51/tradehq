@@ -41,6 +41,7 @@ from app.auth.entitlements import (
     ELITE_ALERT_MAX,
     FREE_WATCHLIST_MAX,
     compute_entitlements,
+    resolve_user_tier,
     require_feature,
     invalidate_entitlements_cache,
     explain_entitlements,
@@ -2682,40 +2683,10 @@ async def get_current_user_info(request: Request, conn=Depends(get_db)):
             "tier": None,
         }
     
-    # REAL-TIME PREMIUM VALIDATION (UUID)
-    is_premium = False
-    premium_until = None
-
-    active_subscription = await conn.fetchrow(
-        """
-        SELECT current_period_end, status, cancel_at_period_end
-        FROM subscriptions
-        WHERE user_id = $1
-          AND status IN ('active', 'trialing', 'trial', 'past_due')
-        ORDER BY created_at DESC
-        LIMIT 1
-        """,
-        user_id
-    )
-
-    if active_subscription:
-        current_period_end = active_subscription["current_period_end"]
-        if entitlement_is_active(
-            status=active_subscription["status"],
-            current_period_end=current_period_end,
-        ):
-            is_premium = True
-            premium_until = current_period_end
-        else:
-            await conn.execute(
-                """
-                UPDATE user_profiles
-                SET is_premium = FALSE, premium_until = NULL, updated_at = NOW()
-                WHERE user_id = $1
-                """,
-                user_id
-            )
-            await enqueue_role_sync(conn, user_id, discord_user_id=str(discord_id), desired=False)
+    # The same entitlement resolver as the app paywall, including one-off
+    # season passes and manual grants. A subscription is not required.
+    ent = await compute_entitlements(request)
+    is_premium = ent["is_premium"]
 
     response_data = {
         "authenticated": True,
@@ -2732,7 +2703,7 @@ async def get_current_user_info(request: Request, conn=Depends(get_db)):
         "youtube_url": profile["youtube_url"],
         "twitch_url": profile["twitch_url"],
         "is_premium": is_premium,
-        "premium_until": premium_until.isoformat() if premium_until else None,
+        "premium_until": ent["premium_until"],
         "last_validated": datetime.now(timezone.utc).isoformat(),
         "features": ["smart_buy", "trade_finder", "advanced_analytics"] if is_premium else [],
         "limits": {
@@ -2748,31 +2719,7 @@ async def get_current_user_info(request: Request, conn=Depends(get_db)):
 @app.get("/api/validate-premium")
 async def validate_premium(user_id: str = Depends(get_current_user), conn=Depends(get_db)):
     """Fast endpoint to validate premium status without full user data"""
-    active_subscription = await conn.fetchrow(
-        """
-        SELECT current_period_end, status
-        FROM subscriptions
-        WHERE user_id = $1
-          AND status IN ('active', 'trialing', 'trial')
-          AND current_period_end > NOW()
-        ORDER BY created_at DESC
-        LIMIT 1
-        """,
-        user_id
-    )
-
-    is_premium = bool(active_subscription)
-
-    # If no active subscription but user marked as premium, fix it
-    if not is_premium:
-        await conn.execute(
-            """
-            UPDATE user_profiles
-            SET is_premium = FALSE, premium_until = NULL, updated_at = NOW()
-            WHERE user_id = $1 AND is_premium = TRUE
-            """,
-            user_id
-        )
+    is_premium = await resolve_user_tier(conn, user_id) == "elite"
 
     return {
         "is_premium": is_premium,
@@ -4222,11 +4169,18 @@ async def _refresh_plan_catalogue(now: float) -> Dict[str, Any]:
 
 @app.get("/api/billing/plans")
 async def get_billing_plans() -> Dict[str, Any]:
-    """Public: the pricing page and every upgrade prompt read from here, so
-    a price change in Stripe is reflected everywhere without a deploy and
-    without two copies of the number drifting apart."""
-    return await _plan_catalogue()
-
+    """Public catalogue: only the FC27 one-off personal pass is for sale."""
+    offer = await fc27_pass_offer()
+    available = offer["available"]
+    return {
+        "plans": {"fc27_pass": {
+            "key": "fc27_pass", "name": "FC27 Season Pass",
+            "configured": available, "price_display": "£3" if available else None,
+            "amount_minor": FC27_PASS_AMOUNT if available else None,
+            "currency": "gbp", "interval": None,
+        }},
+        "trial_days": 0, "any_configured": available,
+    }
 
 
 @app.get("/api/billing/subscription")
@@ -4272,158 +4226,108 @@ async def get_subscription_status(user_id: str = Depends(get_current_user), conn
         raise HTTPException(status_code=500, detail="Failed to get subscription")
 
 @app.post("/api/billing/create-checkout-session")
-async def create_checkout_session(
-    request: Request,
-    user_id: str = Depends(get_current_user),
-    conn=Depends(get_db)
-):
-    """Create Stripe checkout session"""
-    try:
-        data = await request.json()
+async def create_checkout_session(user_id: str = Depends(get_current_user)):
+    """Retire the old recurring checkout, including stale browser clients."""
+    raise HTTPException(status_code=410, detail="Monthly and recurring season plans are no longer sold. Refresh billing to get the FC27 Season Pass.")
 
-        # Existing Platform Subscription Logic
-        price_id = data.get("priceId")
-        billing_cycle = data.get("billingCycle")
-        # Map frontend price IDs to Stripe price IDs
-        price_mapping = {
-            "price_monthly_premium": os.getenv("STRIPE_MONTHLY_PRICE_ID"),
-            "price_season_premium": os.getenv("STRIPE_SEASON_PRICE_ID")
-        }
-        stripe_price_id = price_mapping.get(price_id)
-        if not stripe_price_id:
-            raise HTTPException(status_code=400, detail="Invalid price ID")
-        # Get user profile for email
-        profile = await conn.fetchrow("SELECT * FROM user_profiles WHERE user_id = $1", user_id)
-        if not profile:
-            raise HTTPException(status_code=404, detail="User profile not found")
 
-        existing_subscription = await conn.fetchrow(
-            """
-            SELECT id, status, cancel_at_period_end, current_period_end
-            FROM subscriptions
-            WHERE user_id = $1
-              AND status IN ('active', 'trialing', 'trial', 'past_due')
-              AND (
-                COALESCE(cancel_at_period_end, FALSE) = FALSE
-                OR current_period_end IS NULL
-                OR current_period_end > NOW()
-              )
-            ORDER BY created_at DESC
-            LIMIT 1
-            """,
-            user_id,
-        )
-        if existing_subscription:
-            raise HTTPException(
-                status_code=409,
-                detail="An active subscription already exists for this account",
-            )
-
-        # Use the user's real email if we have one; the old
-        # "{username}@discord.local" placeholder broke Stripe receipts and
-        # dunning emails. Omitting customer_email lets Stripe Checkout
-        # collect a real address instead.
-        real_email = None
-        try:
-            real_email = await conn.fetchval("SELECT email FROM users WHERE id = $1", user_id)
-        except Exception:
-            pass
-
-        checkout_kwargs = {}
-        if real_email:
-            checkout_kwargs["customer_email"] = real_email
-
-        # Redirect targets and trial length are decided HERE, never by the
-        # request body.
-        #
-        # success_url/cancel_url used to come from `data`, so a caller
-        # could point a real Stripe Checkout session at any URL they
-        # liked - a phishing page carrying our branding and a genuine
-        # Stripe flow behind it.
-        #
-        # trial_period_days came from `data.get('trialDays', 7)` too, so
-        # `{"trialDays": 100000}` bought roughly 273 years of Elite for
-        # nothing. Trials are a pricing decision and now live in one
-        # env-controlled constant.
-        success_url = f"{FRONTEND_URL}/#/billing?payment=success&session_id={{CHECKOUT_SESSION_ID}}"
-        cancel_url = f"{FRONTEND_URL}/#/billing?payment=cancelled"
-
-        subscription_data = {
-            'metadata': {
-                'user_id': user_id,
-                'discord_id': user_id,
-                'referral_code': (await conn.fetchval("SELECT referred_by FROM users WHERE id=$1", user_id)) or ''
-            }
-        }
-        if STRIPE_TRIAL_DAYS > 0:
-            subscription_data['trial_period_days'] = STRIPE_TRIAL_DAYS
-
-        session = stripe.checkout.Session.create(
-            **checkout_kwargs,
-            payment_method_types=['card'],
-            line_items=[{
-                'price': stripe_price_id,
-                'quantity': 1,
-            }],
-            mode='subscription',
-            success_url=success_url,
-            cancel_url=cancel_url,
-            metadata={
-                'user_id': user_id,
-                'billing_cycle': billing_cycle,
-                'referral_code': (await conn.fetchval("SELECT referred_by FROM users WHERE id=$1", user_id)) or ''
-            },
-            subscription_data=subscription_data,
-        )
-        return {"sessionId": session.id, "checkoutUrl": session.url}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Create checkout error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to create checkout session")
-
-# One-off promotional pass; intentionally disabled until configured and tested.
-FC27_PASS_PRICE_ID = "price_1UeYqcDBhlcudXxIBLGw8f2O"
+# One one-off personal price. Keep the old £5 webhook format compatible:
+# customers who opened or paid an earlier checkout must not lose access.
+FC27_PASS_AMOUNT = 300
 FC27_PASS_END = datetime(2027, 9, 1, tzinfo=timezone.utc)  # exclusive
+_fc27_price_cache = {"id": None, "at": 0.0, "available": False}
+_fc27_price_lock = asyncio.Lock()
 
-def _fc27_offer_deadline():
-    raw = os.getenv("FC27_PASS_SALES_END_UTC", "").strip()
-    if not raw:
-        return None
-    try:
-        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return value if value.tzinfo else None
-    except ValueError:
-        return None
+
+def _fc27_price_id():
+    return os.getenv("FC27_PASS_PRICE_ID", "").strip()
+
+
+def _fc27_stripe_client():
+    # The pinned Stripe SDK exposes services directly; current SDKs use v1.
+    client = stripe.StripeClient(os.environ["STRIPE_SECRET_KEY"])
+    return getattr(client, "v1", client)
+
+
+async def _verify_fc27_price(price_id: str) -> bool:
+    """Never charge a stale, recurring, archived or incorrectly priced ID."""
+    price = (await asyncio.to_thread(_fc27_stripe_client().prices.retrieve, price_id)).to_dict()
+    return (
+        price.get("id") == price_id
+        and price.get("active") is True
+        and price.get("type") == "one_time"
+        and not price.get("recurring")
+        and price.get("currency") == "gbp"
+        and price.get("unit_amount") == FC27_PASS_AMOUNT
+    )
+
+
+async def _fc27_sale_available():
+    price_id = _fc27_price_id()
+    if not price_id or datetime.now(timezone.utc) >= FC27_PASS_END:
+        return False
+    async with _fc27_price_lock:
+        now = time.time()
+        ttl = _PLAN_CACHE_TTL if _fc27_price_cache["available"] else _PLAN_CACHE_ERROR_TTL
+        if _fc27_price_cache["id"] == price_id and now - _fc27_price_cache["at"] < ttl:
+            return _fc27_price_cache["available"]
+        try:
+            available = await _verify_fc27_price(price_id)
+        except Exception:
+            logger.warning("FC27 pass price could not be verified", exc_info=True)
+            available = False
+        _fc27_price_cache.update(id=price_id, at=now, available=available)
+        return available
+
 
 @app.get("/api/billing/fc27-pass/offer")
 async def fc27_pass_offer():
-    deadline = _fc27_offer_deadline()
-    enabled = bool(deadline and datetime.now(timezone.utc) < deadline)
-    return {"available": enabled, "price_minor": 500, "currency": "gbp",
-            "expires_at": "2027-08-31", "sales_end_utc": deadline.isoformat() if enabled else None}
+    return {"available": await _fc27_sale_available(), "price_minor": FC27_PASS_AMOUNT,
+            "currency": "gbp", "expires_at": "2027-08-31"}
+
 
 @app.post("/api/billing/fc27-pass/checkout")
 async def fc27_pass_checkout(user_id: str = Depends(get_current_user), conn=Depends(get_db)):
-    deadline = _fc27_offer_deadline()
-    if not deadline:
-        raise HTTPException(status_code=503, detail="FC27 Season Pass is not on sale yet")
-    if datetime.now(timezone.utc) >= deadline:
-        raise HTTPException(status_code=410, detail="FC27 Season Pass offer has ended")
-    existing = await conn.fetchval("SELECT premium_until FROM users WHERE id=$1", user_id)
-    if existing and existing >= FC27_PASS_END:
-        raise HTTPException(status_code=409, detail="Your FC27 Season Pass is already active")
+    price_id = _fc27_price_id()
+    if datetime.now(timezone.utc) >= FC27_PASS_END:
+        raise HTTPException(status_code=410, detail="FC27 Season Pass has ended")
+    if not price_id:
+        raise HTTPException(status_code=503, detail="FC27 Season Pass is not available yet")
+    # Don't take another payment from an existing paid or manually granted
+    # account, or a customer whose legacy subscription is still renewing.
+    if await resolve_user_tier(conn, user_id) == "elite":
+        raise HTTPException(status_code=409, detail="You already have Elite access. No additional payment is needed.")
+    existing_subscription = await conn.fetchrow(
+        """SELECT 1 FROM subscriptions WHERE user_id=$1
+           AND status IN ('active', 'trialing', 'trial', 'past_due')
+           AND (COALESCE(cancel_at_period_end, FALSE)=FALSE
+                OR current_period_end IS NULL OR current_period_end > NOW()) LIMIT 1""",
+        user_id,
+    )
+    if existing_subscription:
+        raise HTTPException(status_code=409, detail="You already have a subscription. Manage it from Billing before purchasing the pass.")
     try:
-        session = stripe.checkout.Session.create(
-            mode="payment",
-            payment_method_types=["card"],
-            line_items=[{"price": FC27_PASS_PRICE_ID, "quantity": 1}],
-            client_reference_id=user_id,
-            metadata={"kind": "fc27_season_pass", "user_id": user_id},
-            payment_intent_data={"metadata": {"kind": "fc27_season_pass", "user_id": user_id}},
-            success_url=f"{FRONTEND_URL}/#/billing?payment=success&session_id={{CHECKOUT_SESSION_ID}}",
-            cancel_url=f"{FRONTEND_URL}/#/billing?payment=cancelled",
+        if not await _verify_fc27_price(price_id):
+            raise HTTPException(status_code=503, detail="FC27 Season Pass pricing is unavailable")
+        # Metadata is written server-side; the signed webhook checks the
+        # expected amount and the account binding before granting access.
+        metadata = {"kind": "fc27_season_pass", "user_id": user_id, "pass_version": "300"}
+        session = await asyncio.to_thread(
+            _fc27_stripe_client().checkout.sessions.create,
+            {
+                "mode": "payment",
+                "line_items": [{"price": price_id, "quantity": 1}],
+                "client_reference_id": user_id,
+                "metadata": metadata,
+                "payment_intent_data": {"metadata": metadata},
+                "success_url": f"{FRONTEND_URL}/#/billing?payment=success&session_id={{CHECKOUT_SESSION_ID}}",
+                "cancel_url": f"{FRONTEND_URL}/#/billing?payment=cancelled",
+            },
+            # Repeated clicks in the same short interval reuse the session.
+            {"idempotency_key": f"fc27-pass-{user_id}-{price_id}-{int(time.time() // 300)}"},
         )
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("FC27 pass checkout failed")
         raise HTTPException(status_code=502, detail="Unable to open checkout")
@@ -4537,10 +4441,13 @@ async def stripe_webhook(request: Request, conn=Depends(get_db)):
                 await discord_feed_billing.handle_discord_feed_subscription_updated(event_object, conn)
             elif event['type'] == 'customer.subscription.deleted':
                 await discord_feed_billing.handle_discord_feed_subscription_deleted(event_object, conn)
-        elif event['type'] == 'checkout.session.completed':
+        elif event['type'] in ('checkout.session.completed', 'checkout.session.async_payment_succeeded'):
             if (event_object.get("metadata") or {}).get("kind") == "fc27_season_pass":
-                await handle_fc27_pass_checkout_completed(event_object, conn)
-            else:
+                # Delayed methods may emit completed while still unpaid.
+                # Only the later successful event can grant the pass.
+                if event_object.get("payment_status") == "paid":
+                    await handle_fc27_pass_checkout_completed(event_object, conn)
+            elif event['type'] == 'checkout.session.completed':
                 await handle_checkout_completed(event_object, conn)
         elif event['type'] == 'customer.subscription.created':
             await handle_subscription_created(event_object, conn)
@@ -4581,11 +4488,15 @@ async def handle_fc27_pass_checkout_completed(session, conn):
     """Grant access only from a verified Stripe webhook for a fully paid one-off checkout."""
     metadata = session.get("metadata") or {}
     user_id = metadata.get("user_id")
-    if not (user_id and metadata.get("kind") == "fc27_season_pass"
+    version = metadata.get("pass_version")
+    expected_amount = {None: 500, "300": FC27_PASS_AMOUNT}.get(version)
+    if not (user_id and expected_amount is not None
+            and session.get("client_reference_id") == user_id
+            and metadata.get("kind") == "fc27_season_pass"
             and session.get("mode") == "payment"
             and session.get("payment_status") == "paid"
             and session.get("currency") == "gbp"
-            and session.get("amount_total") == 500):
+            and session.get("amount_total") == expected_amount):
         raise ValueError("FC27 pass checkout failed payment verification")
     updated = await conn.execute(
         "UPDATE users SET premium_until=GREATEST(COALESCE(premium_until, $2::timestamptz), $2::timestamptz) WHERE id=$1",
@@ -4594,6 +4505,7 @@ async def handle_fc27_pass_checkout_completed(session, conn):
     if updated != "UPDATE 1":
         raise ValueError("FC27 pass account not found")
     invalidate_entitlements_cache(user_id)
+    await enqueue_role_sync(conn, user_id)
 
 
 async def handle_checkout_completed(session, conn):
@@ -4767,7 +4679,7 @@ async def handle_subscription_deleted(subscription, conn):
         "SELECT discord_id::text FROM users WHERE id=$1", user_id
     )
     await enqueue_role_sync(
-        conn, user_id, discord_user_id=discord_user_id, desired=False
+        conn, user_id, discord_user_id=discord_user_id
     )
     invalidate_entitlements_cache(user_id)
 

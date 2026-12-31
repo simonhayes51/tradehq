@@ -73,13 +73,13 @@ describe("UpgradePrompt", () => {
   });
 
   it("shows the live Stripe price on the prompt itself", () => {
-    plans.value = { data: { plans: { monthly: { configured: true, price_display: "£4.99/month" } } } };
+    plans.value = { data: { plans: { fc27_pass: { configured: true, price_display: "£3" } } } };
     renderPrompt(GATED.trade_finder);
-    expect(screen.getByText(/£4\.99\/month/)).toBeInTheDocument();
+    expect(screen.getByText(/£3 one-off/)).toBeInTheDocument();
   });
 
   it("says nothing about price rather than guessing when Stripe is unconfigured", () => {
-    plans.value = { data: { plans: { monthly: { configured: false } }, any_configured: false } };
+    plans.value = { data: { plans: { fc27_pass: { configured: false } }, any_configured: false } };
     renderPrompt(GATED.trade_finder);
     expect(screen.queryByText(/£/)).not.toBeInTheDocument();
     // The CTA still works - an unreachable price must not remove the

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import inspect
 import os
-import re
 
 import pytest
 
@@ -50,42 +49,26 @@ def _checkout_source() -> str:
 
 
 class TestClientCannotControlTheCheckout:
-    def test_trial_length_does_not_come_from_the_request_body(self):
-        # `data.get('trialDays', 7)` meant {"trialDays": 100000} bought
-        # roughly 273 years of Elite for nothing.
-        source = _checkout_source()
-        assert "trialDays" not in source
-        assert "STRIPE_TRIAL_DAYS" in source
+    def test_legacy_recurring_checkout_is_disabled(self):
+        import asyncio
+        import main
 
-    def test_redirect_urls_do_not_come_from_the_request_body(self):
-        # success_url/cancel_url from `data` let a caller point a real
-        # Stripe Checkout session at any page they liked.
-        source = _checkout_source()
-        assert 'data.get("successUrl"' not in source
-        assert 'data.get("cancelUrl"' not in source
+        with pytest.raises(main.HTTPException) as exc:
+            asyncio.run(main.create_checkout_session(user_id="user-id"))
+        assert exc.value.status_code == 410
+
+    def test_season_pass_is_one_off_and_server_owned(self):
+        import main
+
+        source = _code_of(main.fc27_pass_checkout)
+        assert '"mode": "payment"' in source
+        assert '"mode": "subscription"' not in source
         assert "FRONTEND_URL" in source
-
-    def test_the_success_url_is_on_our_own_frontend(self):
-        source = _checkout_source()
-        match = re.search(r'success_url = f"\{FRONTEND_URL\}([^"]*)"', source)
-        assert match, "success_url must be built from FRONTEND_URL"
-        assert match.group(1).startswith("/#/")
-
-    def test_trial_is_omitted_entirely_when_configured_to_zero(self):
-        # Not "trial_period_days: 0", which Stripe rejects.
-        source = _checkout_source()
-        assert "if STRIPE_TRIAL_DAYS > 0:" in source
-
-    def test_checkout_refuses_existing_active_subscription(self):
-        source = _checkout_source()
+        assert "trial_period_days" not in source
+        assert "_verify_fc27_price(price_id)" in source
         assert "existing_subscription" in source
-        assert "active', 'trialing', 'trial', 'past_due" in source
         assert "status_code=409" in source
-
-    def test_checkout_preserves_intentional_http_errors(self):
-        source = _checkout_source()
         assert "except HTTPException:" in source
-        assert "raise" in source
 
 
 class TestAccountDeletionStopsBilling:

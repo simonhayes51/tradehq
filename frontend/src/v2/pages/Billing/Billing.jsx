@@ -11,7 +11,7 @@
 // unnecessarily."
 import { useEffect, useState } from "react";
 import { useSearchParams, Link } from "react-router-dom";
-import { Crown, Check, CreditCard, Shield, Clock, AlertTriangle, MessageCircle, ExternalLink, Gift, Hash, Loader2, Settings } from "lucide-react";
+import { Crown, Check, CreditCard, Shield, AlertTriangle, MessageCircle, ExternalLink, Hash, Loader2, Settings } from "lucide-react";
 import SectionCard from "../../components/SectionCard";
 import PlanComparison from "../../components/PlanComparison";
 import api from "../../../axios";
@@ -23,65 +23,7 @@ import { useEntitlements } from "../../../context/EntitlementsContext";
 import "../../styles/billing.css";
 
 const API_BASE = import.meta.env.VITE_API_URL || "";
-
-function Fc27SeasonPassOffer() {
-  const [offer, setOffer] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let mounted = true;
-    api.get("/api/billing/fc27-pass/offer").then(({ data }) => {
-      if (mounted) setOffer(data);
-    }).catch(() => {});
-    return () => { mounted = false; };
-  }, []);
-  if (!offer?.available) return null;
-  const purchase = async () => {
-    setBusy(true);
-    setError("");
-    try {
-      const { data } = await api.post("/api/billing/fc27-pass/checkout");
-      if (!data?.checkoutUrl) throw new Error("Checkout unavailable");
-      window.location.assign(data.checkoutUrl);
-    } catch (err) {
-      setError(err?.response?.data?.detail || "Unable to open checkout. No payment was taken.");
-      setBusy(false);
-    }
-  };
-  return (
-    <SectionCard title="FC27 Season Pass — £5" className="billing-v2-price-card">
-      <p><strong>One payment. Elite until 31 August 2027.</strong></p>
-      <p>No free trial, no monthly payments and no automatic renewal.</p>
-      <p>Offer ends {new Date(offer.sales_end_utc).toLocaleString("en-GB", { timeZone: "Europe/London" })} UK time.</p>
-      <button type="button" className="billing-v2-btn primary full" disabled={busy} onClick={purchase}>
-        {busy ? "Opening secure checkout…" : "Get FC27 Season Pass — £5"}
-      </button>
-      {error ? <p className="billing-v2-msg err" role="alert">{error}</p> : null}
-    </SectionCard>
-  );
-}
-
-
-
-// Only the identity of each plan lives here. The PRICE comes from
-// GET /api/billing/plans, which reads Stripe.
-//
-// This file used to hardcode "£3/month" and "£25/season" while the
-// backend's own subscription response hardcoded "£9.99/month" and Stripe
-// charged whatever the configured Price object cost - so a customer could
-// be quoted one number at checkout and shown another on their account
-// page. There is now one source and it is the one that takes the money.
-const PLAN_KEYS = {
-  monthly: { key: "monthly", priceId: "price_monthly_premium", label: "Monthly" },
-  yearly: { key: "season", priceId: "price_season_premium", label: "Full season" },
-};
-
-function seasonSavingPercent(plans) {
-  const monthly = Number(plans?.plans?.monthly?.amount_minor);
-  const season = Number(plans?.plans?.season?.amount_minor);
-  if (!monthly || !season || season >= monthly * 12) return null;
-  return Math.round((1 - season / (monthly * 12)) * 100);
-}
+const PASS_END = Date.parse("2027-09-01T00:00:00Z");
 
 // The real, currently-shipped v2 feature set - not the v1 list's
 // "Smart Buy AI"/"Sharpe ratio and max drawdown"/generic AI language,
@@ -235,7 +177,7 @@ const BILLING_ERRORS = {
   402: "Your card was declined. Nothing has been charged. Try a different payment method.",
   403: "That action isn't available on your account. Nothing has been charged.",
   404: "We couldn't find that subscription. Nothing has been charged — please refresh and try again.",
-  409: "There's already a checkout in progress for this account. Finish or close it, then try again.",
+  409: "Your account already has access or an existing subscription. Check your billing details.",
   429: "Too many attempts in a row. Wait a minute and try again — nothing has been charged.",
 };
 
@@ -256,7 +198,7 @@ async function billingError(response, fallback) {
   if (response.status >= 500) {
     return "The payment service isn't responding. Nothing has been charged — please try again shortly.";
   }
-  return BILLING_ERRORS[response.status] || detail || fallback;
+  return detail || BILLING_ERRORS[response.status] || fallback;
 }
 
 export default function Billing() {
@@ -264,18 +206,14 @@ export default function Billing() {
   const unlockContext = searchParams.get("unlock");
   const [user, setUser] = useState(null);
   const [isPremium, setIsPremium] = useState(false);
-  const [billingCycle, setBillingCycle] = useState("yearly");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [currentSubscription, setCurrentSubscription] = useState(null);
   const { data: plans } = useBillingPlans();
   const { refreshEntitlements } = useEntitlements();
-  const activePlan = plans?.plans?.[PLAN_KEYS[billingCycle].key];
-  const priceDisplay = headlinePrice(plans, PLAN_KEYS[billingCycle].key);
-  const seasonSaving = seasonSavingPercent(plans);
-  const trialDays = Math.max(0, Number(plans?.trial_days || 0));
-  const hasTrial = trialDays > 0;
+  const activePlan = plans?.plans?.fc27_pass;
+  const priceDisplay = headlinePrice(plans);
   const checkoutAvailable = activePlan?.configured === true && Boolean(priceDisplay);
 
   useEffect(() => {
@@ -287,11 +225,11 @@ export default function Billing() {
     // is probably on its way, and we poll our own backend until it lands.
     const urlParams = new URLSearchParams(window.location.hash.split("?")[1] || window.location.search);
     if (urlParams.get("payment") === "success") {
-      track(EVENTS.CHECKOUT_COMPLETED, { plan: PLAN_KEYS[billingCycle].key });
-      setSuccess("Payment received. Confirming it with Stripe…");
+      track(EVENTS.CHECKOUT_COMPLETED, { plan: "fc27_pass" });
+      setSuccess("Checkout submitted. Waiting for payment confirmation…");
       confirmUpgrade();
     } else if (urlParams.get("payment") === "cancelled") {
-      track(EVENTS.CHECKOUT_CANCELLED, { plan: PLAN_KEYS[billingCycle].key });
+      track(EVENTS.CHECKOUT_CANCELLED, { plan: "fc27_pass" });
       setError("Checkout was cancelled and you haven't been charged. You can start again whenever you like.");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -324,11 +262,10 @@ export default function Billing() {
       // eslint-disable-next-line no-await-in-loop
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }
-    setSuccess("");
+    // Keep the submitted-checkout notice visible so the payment button stays disabled.
     setError(
-      "Your payment went through, but Stripe hasn't confirmed it with us yet. This usually " +
-      "resolves within a minute — refresh this page. Nothing has gone wrong with your payment, " +
-      "and you won't be charged twice.",
+      "We're still waiting for payment confirmation from Stripe. Some payment methods take longer. " +
+      "Check your Stripe receipt and refresh later; please don't start another checkout while payment is pending.",
     );
   }
 
@@ -370,17 +307,11 @@ export default function Billing() {
   async function createCheckoutSession() {
     if (loading || !checkoutAvailable) return; // fail closed if live Stripe pricing is unavailable
     setLoading(true); setError(""); setSuccess("");
-    track(EVENTS.CHECKOUT_STARTED, { plan: PLAN_KEYS[billingCycle].key });
+    track(EVENTS.CHECKOUT_STARTED, { plan: "fc27_pass" });
     try {
-      const res = await fetch(`${API_BASE}/api/billing/create-checkout-session`, {
+      const res = await fetch(`${API_BASE}/api/billing/fc27-pass/checkout`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({
-          priceId: PLAN_KEYS[billingCycle].priceId,
-          billingCycle,
-          paymentMethod: "stripe",
-        }),
       });
       if (!res.ok) {
         setError(await billingError(res, "We couldn't start checkout. Nothing has been charged — please try again."));
@@ -465,7 +396,7 @@ export default function Billing() {
           <header className="billing-v2-head">
             {unlockContext ? <span className="billing-v2-context">{contextSentence}</span> : null}
             <h1>Sign in to manage billing</h1>
-            <p>Create a free account or sign in to see plans and upgrade to Elite.</p>
+            <p>Create a free account or sign in to get the FC27 Season Pass — one payment, no renewal.</p>
           </header>
           <div className="billing-v2-actions" style={{ justifyContent: "center" }}>
             <Link to={`/signup?from=${encodeURIComponent(returnTo)}`} className="billing-v2-btn primary">Create free account</Link>
@@ -479,36 +410,49 @@ export default function Billing() {
   return (
     <main className="v2-destination billing-v2">
       <div className="billing-v2-inner">
-        {isPremium && currentSubscription ? (
+        {isPremium || currentSubscription ? (
           <>
             <header className="billing-v2-head">
-              <span className="billing-v2-badge"><Crown size={14} /> ELITE ACTIVE</span>
-              <h1>You're on Elite</h1>
-              <p>Every feature below is unlocked on your account right now.</p>
+              <span className="billing-v2-badge"><Crown size={14} /> {isPremium ? "ELITE ACTIVE" : "EXISTING SUBSCRIPTION"}</span>
+              <h1>{isPremium ? "You're on Elite" : "Manage your existing subscription"}</h1>
+              <p>{isPremium ? "Every feature below is unlocked on your account right now." : "Manage your existing billing before buying a season pass."}</p>
             </header>
 
             {success ? <div className="billing-v2-msg ok">{success}</div> : null}
             {error ? <div className="billing-v2-msg err"><AlertTriangle size={15} /> {error}</div> : null}
 
-            <SectionCard title="Current plan" className="billing-v2-plan">
-              <div className="billing-v2-plan-row">
-                <div>
-                  <strong>{currentSubscription.plan_name}</strong>
-                  <p>Next billing: {currentSubscription.next_billing_date ? new Date(currentSubscription.next_billing_date).toLocaleDateString("en-GB") : "—"}</p>
-                  <p>{currentSubscription.amount_display}</p>
+            {currentSubscription ? (
+              <SectionCard title="Existing subscription" className="billing-v2-plan">
+                <div className="billing-v2-plan-row">
+                  <div>
+                    <strong>{currentSubscription.plan_name}</strong>
+                    <p>{currentSubscription.cancel_at_period_end ? "Access ends" : "Next billing"}: {currentSubscription.next_billing_date ? new Date(currentSubscription.next_billing_date).toLocaleDateString("en-GB") : "—"}</p>
+                    <p>{currentSubscription.amount_display}</p>
+                    <p>New customers now buy a one-off FC27 Season Pass. Your existing subscription has not been changed automatically.</p>
+                  </div>
                 </div>
-              </div>
-              <div className="billing-v2-actions">
-                <button onClick={updatePaymentMethod} disabled={loading} className="billing-v2-btn secondary">
-                  <CreditCard size={15} /> {loading ? "Working…" : "Update payment method"}
-                </button>
-                <button onClick={cancelSubscription} disabled={loading} className="billing-v2-btn ghost">
-                  {loading ? "Working…" : "Cancel subscription"}
-                </button>
-              </div>
-            </SectionCard>
+                <div className="billing-v2-actions">
+                  <button onClick={updatePaymentMethod} disabled={loading} className="billing-v2-btn secondary">
+                    <CreditCard size={15} /> {loading ? "Working…" : "Update payment method"}
+                  </button>
+                  {!currentSubscription.cancel_at_period_end && (
+                    <button onClick={cancelSubscription} disabled={loading} className="billing-v2-btn ghost">
+                      {loading ? "Working…" : "Cancel renewal"}
+                    </button>
+                  )}
+                </div>
+              </SectionCard>
+            ) : (
+              <SectionCard title="Current access" className="billing-v2-plan">
+                <strong>Elite access active</strong>
+                {user?.premium_until && (Date.parse(user.premium_until) === PASS_END
+                  ? <p>Access through 31 August 2027. No renewal.</p>
+                  : <p>Access expires {new Date(user.premium_until).toLocaleDateString("en-GB", { timeZone: "UTC" })}.</p>)}
+                <p>No additional payment required.</p>
+              </SectionCard>
+            )}
 
-            <SectionCard title="Your Elite features">
+            {isPremium && <><SectionCard title="Your Elite features">
               <div className="billing-v2-feature-grid">
                 {ELITE_FEATURES.map((f) => (
                   <div key={f.title} className="billing-v2-feature">
@@ -528,7 +472,7 @@ export default function Billing() {
               <a href={DISCORD_INVITE_URL} target="_blank" rel="noreferrer" className="billing-v2-btn secondary">
                 Open Discord <ExternalLink size={13} />
               </a>
-            </div>
+            </div></>}
           </>
         ) : (
           <>
@@ -541,39 +485,19 @@ export default function Billing() {
             {success ? <div className="billing-v2-msg ok">{success}</div> : null}
             {error ? <div className="billing-v2-msg err"><AlertTriangle size={15} /> {error}</div> : null}
 
-            <Fc27SeasonPassOffer />
-
-            <div className="billing-v2-toggle" role="tablist" aria-label="Billing cycle">
-              <button role="tab" aria-selected={billingCycle === "monthly"} className={billingCycle === "monthly" ? "active" : ""} onClick={() => setBillingCycle("monthly")}>Monthly</button>
-              <button role="tab" aria-selected={billingCycle === "yearly"} className={billingCycle === "yearly" ? "active" : ""} onClick={() => setBillingCycle("yearly")}>
-                Season {seasonSaving ? <span className="billing-v2-save-pill">Save {seasonSaving}%</span> : null}
-              </button>
-            </div>
-
-            <SectionCard className="billing-v2-price-card">
+            <SectionCard title="FC27 Season Pass" className="billing-v2-price-card">
               <div className="billing-v2-price">
-                {/* Straight from Stripe. When it is unreachable we say so
-                    rather than showing a number that might not be what the
-                    customer is about to be charged. */}
                 <span className="amount">{priceDisplay || "Pricing unavailable"}</span>
               </div>
-              {!checkoutAvailable ? (
-                <p className="billing-v2-price-total">
-                  We couldn&apos;t load live pricing just now. Try again in a moment — nothing is
-                  charged until you confirm on Stripe&apos;s own checkout page.
-                </p>
-              ) : null}
-
-              {hasTrial ? (
-                <div className="billing-v2-trial">
-                  <Gift size={15} /> <span>{trialDays}-day free trial included — cancel any time during the trial and you won&apos;t be charged.</span>
-                </div>
-              ) : null}
-
-              <button onClick={createCheckoutSession} disabled={loading || !checkoutAvailable} className="billing-v2-btn primary full">
-                {loading ? "Starting checkout…" : !checkoutAvailable ? "Pricing unavailable" : hasTrial ? <><Gift size={16} /> Start {trialDays}-day free trial</> : <><Crown size={16} /> Continue to secure checkout</>}
+              <p><strong>One payment. Full Elite access through 31 August 2027.</strong></p>
+              <p>No free trial, monthly charges or automatic renewal.</p>
+              {!checkoutAvailable && (
+                <p className="billing-v2-price-total">Checkout is currently unavailable. Please try again later.</p>
+              )}
+              <button onClick={createCheckoutSession} disabled={loading || !checkoutAvailable || Boolean(success)} className="billing-v2-btn primary full">
+                {loading ? "Starting checkout…" : !checkoutAvailable ? "Pricing unavailable" : `Get FC27 Season Pass — ${priceDisplay}`}
               </button>
-              <div className="billing-v2-secure"><Shield size={13} /> Secure payment via Stripe · Cancel any time</div>
+              <div className="billing-v2-secure"><Shield size={13} /> Secure one-off payment via Stripe</div>
             </SectionCard>
 
             <SectionCard title="What's included">
@@ -597,17 +521,13 @@ export default function Billing() {
               <PlanComparison elitePrice={priceDisplay} />
             </SectionCard>
 
-            <p className="billing-v2-cancel-note">
-              <Clock size={13} /> Cancel any time from this page. Elite stays active until the end of
-              the period you&apos;ve already paid for.{hasTrial ? ` Cancelling during the ${trialDays}-day trial means you're never charged.` : ""}
-            </p>
           </>
         )}
 
         <DiscordServerPlansSection />
 
         <p className="billing-v2-legal">
-          By subscribing, you agree to our{" "}
+          By purchasing access, you agree to our{" "}
           <Link to="/terms">Terms of Service</Link> and{" "}
           <Link to="/privacy">Privacy Policy</Link>.
         </p>
