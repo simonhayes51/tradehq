@@ -40,7 +40,7 @@ export default function UpgradePrompt({
 }) {
   const { isAuthenticated } = useAuth();
   const { data: plans } = useBillingPlans();
-  const price = headlinePrice(plans, "monthly");
+  const price = headlinePrice(plans);
 
   useEffect(() => {
     trackOnce(EVENTS.UPGRADE_PROMPT_VIEWED, { feature }, feature);
@@ -75,7 +75,7 @@ export default function UpgradePrompt({
             oldest dark pattern in subscriptions. When Stripe is
             unreachable we say nothing rather than guessing. */}
         {isAuthenticated && price ? (
-          <span className="upgrade-prompt-price">{price}, cancel anytime</span>
+          <span className="upgrade-prompt-price">{price} one-off · through 31 August 2027</span>
         ) : null}
         {!isAuthenticated ? (
           <span className="upgrade-prompt-price">Free account, no card needed</span>

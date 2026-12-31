@@ -176,7 +176,7 @@ export default function Account() {
           {isElite && subscription ? (
             <dl className="v2-account-billing-facts">
               <div><dt>Price</dt><dd>{subscription.amount_display || "—"}</dd></div>
-              <div><dt>Renews</dt><dd>{subscription.next_billing_date ? new Date(subscription.next_billing_date).toLocaleDateString("en-GB") : "—"}</dd></div>
+              <div><dt>{subscription.cancel_at_period_end ? "Access ends" : "Renews"}</dt><dd>{subscription.next_billing_date ? new Date(subscription.next_billing_date).toLocaleDateString("en-GB") : "—"}</dd></div>
             </dl>
           ) : null}
           {/* The upgrade route from a Free account. /billing existed but
@@ -191,8 +191,7 @@ export default function Account() {
             </Link>
           ) : (
             <div className="v2-account-billing-actions">
-              <Link className="v2-account-manage" to="/billing">Update payment method</Link>
-              <Link className="v2-account-manage ghost" to="/billing">Cancel subscription</Link>
+              <Link className="v2-account-manage" to="/billing">{subscription ? "Manage subscription" : "View Elite access"}</Link>
             </div>
           )}
         </div>

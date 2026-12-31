@@ -345,8 +345,7 @@ function PlanCard({ name, price, suffix, description, features, action, href, fe
 
 function Pricing() {
   const plans = useBillingPlans();
-  const monthly = headlinePrice(plans.data, "monthly");
-  const season = headlinePrice(plans.data, "season");
+  const passPrice = headlinePrice(plans.data);
 
   return (
     <section id="pricing" className="pub-section pub-pricing">
@@ -374,12 +373,12 @@ function Pricing() {
               href={APP_SIGNUP}
             />
             <PlanCard
-              name={PAID_PLAN_NAME}
-              price={monthly}
-              suffix={season ? `or ${season}` : null}
-              description="Get the full live feed, higher limits and access to every trading tool."
+              name={`${PAID_PLAN_NAME} — FC27 Season Pass`}
+              price={passPrice}
+              suffix="one payment"
+              description="Full Elite access through 31 August 2027. No subscription or renewal."
               features={["Full live trade feed", ...personalFeatures.slice(1)]}
-              action={`Create account for ${PAID_PLAN_NAME}`}
+              action="Get FC27 Season Pass"
               href={APP_SIGNUP_FOR_ELITE}
               featured
             />

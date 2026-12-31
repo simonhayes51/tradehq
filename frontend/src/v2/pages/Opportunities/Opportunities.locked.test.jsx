@@ -19,7 +19,7 @@ vi.mock("../../hooks/useFutggMarket", () => ({
 vi.mock("../../../context/AuthContext", () => ({ useAuth: () => ({ isAuthenticated: true }) }));
 vi.mock("../../hooks/useBillingPlans", async (importOriginal) => ({
   ...(await importOriginal()),
-  useBillingPlans: () => ({ data: { plans: { monthly: { configured: true, price_display: "£3/month" } } } }),
+  useBillingPlans: () => ({ data: { plans: { fc27_pass: { configured: true, price_display: "£3" } } } }),
 }));
 
 const tracked = vi.hoisted(() => ({ calls: [] }));

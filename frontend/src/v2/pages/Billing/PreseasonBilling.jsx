@@ -39,7 +39,7 @@ export default function PreseasonBilling() {
 
         <SectionCard title="What happens at FC27?">
           <p style={{ margin: 0 }}>
-            This giveaway is separate from the normal Elite subscription and its standard Stripe trial. We will not create a subscription or charge a payment method when the preseason access ends.
+            This giveaway is separate from the one-off FC27 Season Pass. We will not create a subscription or charge a payment method when the preseason access ends.
           </p>
         </SectionCard>
       </div>
