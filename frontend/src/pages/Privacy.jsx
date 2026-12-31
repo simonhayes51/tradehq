@@ -29,8 +29,10 @@ export default function Privacy() {
         together with ownership and permission information. We use that information only to work
         out which registered EAFC.Live Discord Server Feeds you are allowed to manage. We keep only
         the IDs of matching registered servers in your signed login session, not your complete Discord
-        server list. We do not receive your email address or Discord password through this process -
-        Discord authenticates you, and we never see or store a password.
+        server list. Normal Discord sign-in does not request your email. If you specifically choose
+        to recover a paid Season Pass using Discord, we request your verified email to match
+        against the email you used at Stripe. Discord authenticates you, and we never see or
+        store your Discord password.
       </p>
 
       <h2>What you create in the app</h2>
@@ -58,15 +60,20 @@ export default function Privacy() {
         payment details directly - EAFC.Live does not receive or store your card number. What we
         do store is your Stripe customer/subscription reference and your subscription status
         (active, cancelled, trial, etc.), so we can show you the correct plan and manage renewals.
+        For one-time passes purchased before signup, we retain a minimal payment record,
+        a protected (keyed hash) representation of your receipt email, and a claim status.
+        This lets us link a paid purchase to your account or recover an unclaimed purchase.
       </p>
 
       <h2>Cookies and sessions</h2>
       <p>
-        EAFC.Live uses a single session cookie to keep you signed in. It's a signed cookie (it
+        EAFC.Live uses a session cookie to keep you signed in. It's a signed cookie (it
         can't be edited by you or anyone else without invalidating it), sent only over HTTPS in
         production, and lasts up to 14 days from when you last signed in, after which you'll need
         to sign in again. We don't use advertising or tracking cookies, and we don't run any
-        third-party analytics or tracking scripts on this site.
+        third-party analytics or tracking scripts on this site. A separate essential,
+        HTTPS-only guest purchase cookie keeps the pass claim available in this browser
+        for up to a year; we store only its hash in the database.
       </p>
 
       <h2>How long we keep data</h2>
@@ -74,7 +81,7 @@ export default function Privacy() {
         Your watchlist, alerts, trade history, portfolio and settings are kept for as long as
         your account exists - there is currently no automatic time-based deletion of this data
         while your account is active. If you subscribe to Premium, we keep a record of that
-        subscription (via Stripe) for as long as reasonably necessary for accounting purposes,
+        subscription or one-time pass (via Stripe and our minimal payment records) for as long as reasonably necessary for accounting purposes,
         even after you cancel or delete your account - see "Deleting your account" below. Deleting
         data from our live database does not guarantee instant removal from routine backups,
         which are retained for a limited period as part of normal database operation before being

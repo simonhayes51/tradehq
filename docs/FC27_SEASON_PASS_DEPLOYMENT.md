@@ -23,7 +23,7 @@ remain free. Discord Server Feed products are not changed.
    destination receives `checkout.session.completed` and
    `checkout.session.async_payment_succeeded` as well as the existing
    subscription/invoice events. Do not replace the signing secret.
-5. Deploy frontend and backend together. No new database migration.
+5. Deploy frontend and backend together. The initial price change had no new migration; the guest checkout follow-up requires migration 105 below.
    Verify the backend's `GET /api/billing/plans` response contains only
    `fc27_pass`, configured true, price_display "£3", amount_minor 300,
    trial_days 0. A false configured flag means the price still needs setup.
@@ -56,3 +56,49 @@ The old code used a separate hardcoded £5 price and sales-end env var.
 Do not re-enable that route or old recurring checkout accidentally.
 Keep the new one-time price and webhook handling available for any
 already initiated £3 payments if frontend changes need rolling back.
+
+## Payment-first guest checkout (follow-up)
+
+The direct purchase URL is `https://app.eafc.live/#/season-pass`. It
+opens Stripe immediately, without sending a guest to free signup.
+When already authenticated, the route reuses the account-bound checkout
+and existing Elite/subscription protections.
+
+- Core migration `105_fc27_guest_purchases.sql` creates the durable claim
+  ledger. The deployment boot runner applies it (including a targeted
+  recovery pass if an earlier unrelated migration fails). Check the core
+  database on the home server: `SELECT to_regclass('public.fc27_guest_purchases');`.
+  Do not launch guest checkout if this table is absent. A missing table
+  fails checkout before a Stripe Session can be opened.
+- Keep the existing `FC27_PASS_PRICE_ID`, Stripe key and signing secret.
+  Verify the existing Stripe webhook destination has
+  `checkout.session.completed`, `checkout.session.async_payment_succeeded`
+  and `checkout.session.async_payment_failed` enabled. Keep existing
+  subscription/invoice events as well.
+- Deploy backend and frontend together. Stripe Checkout redirects to
+  `/#/season-pass/claim`. Only the signature-verified, paid webhook marks
+  a purchase paid; the return URL never grants access. The guest claim
+  and entitlement extension are committed together, with a row lock;
+  repeat claims cannot grant access to another account.
+- Normal linking uses the existing Discord identify scope; explicit
+  receipt recovery additionally requests email and only uses a verified
+  email matched to the Stripe receipt email. The durable ledger stores
+  keyed email digests, not raw receipt emails, and a hashed random
+  browser credential. Keep the app's session signing secret stable
+  across deploys (rotating it breaks receipt-digest recovery; the
+  persistent browser credential and manual receipt verification remain
+  available).
+- A buyer can close Stripe or the browser and reopen the purchase URL,
+  or use `https://app.eafc.live/#/season-pass/claim`. If their cookie is
+  gone and the Discord email differs from the receipt email, support
+  must verify control of the receipt independently before linking the
+  purchase manually. Never accept a Stripe Session ID alone as proof of
+  ownership. Operators can locate the unclaimed ledger row by verified
+  Stripe Checkout Session ID; the payment ID, purchase status and
+  claimed account are available without exposing emails.
+- Test in a Stripe sandbox before live marketing: new signed-out buyer,
+  cancellation/resume, paid webhook before/after Stripe redirect,
+  Discord linking and successful Elite access, repeated claim, cleared
+  browser cookie plus verified matching email recovery, mismatched
+  email rejection, and existing signed-in member checkout. Check live
+  webhook delivery and role reconciliation after deployment.

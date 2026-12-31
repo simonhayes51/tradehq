@@ -79,6 +79,13 @@ export default function Signup() {
     if (oauthError) setError(OAUTH_ERRORS[oauthError] || OAUTH_ERRORS.server_error);
   }, [oauthError]);
 
+  // Earlier public pricing links intentionally routed through free signup.
+  // Preserve links already shared in Discord, but send paid-intent visitors
+  // directly to the new Checkout route.
+  if (from === "/billing?unlock=elite" && !oauthError) {
+    return <Navigate to="/season-pass" replace />;
+  }
+
   if (isAuthenticated) {
     // Every authenticated signup return passes through /welcome. That page
     // owns the one authoritative "does this account still need onboarding?"

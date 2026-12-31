@@ -39,7 +39,9 @@ export default function Terms() {
       <p>
         New personal Elite access is sold as a one-off FC27 Season Pass. It provides Elite access
         through 31 August 2027 and does not automatically renew or include future game editions.
-        The price is shown on the Billing page and confirmed in Stripe before you pay.
+        The price is shown on the pricing page and confirmed in Stripe before you pay. If you buy
+        before signing in, link your Discord account after payment to activate your pass. Keep your
+        Stripe receipt so we can help recover an unclaimed purchase if necessary.
       </p>
       <h2>Existing Elite subscriptions</h2>
       <p>Existing recurring subscriptions retain their original terms until they are cancelled.</p>

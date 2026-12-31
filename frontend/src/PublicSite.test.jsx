@@ -119,12 +119,11 @@ describe("public personal pricing", () => {
     expect(within(personal).queryByText(/£3\/month|£25\/season/)).not.toBeInTheDocument();
   });
 
-  it("sends a signed-out Elite prospect through free signup first and returns them to billing", () => {
+  it("sends a paid prospect directly to the guest Checkout route", () => {
     billingPlans.value = { data: { plans: { fc27_pass: { configured: true, price_display: "£3" } } } };
     renderSite();
     const elite = screen.getByRole("link", { name: "Get FC27 Season Pass" });
-    expect(elite.getAttribute("href")).toMatch(/^https:\/\/app\.eafc\.live\/#\/signup\?from=/);
-    expect(decodeURIComponent(elite.getAttribute("href"))).toContain("/billing?unlock=elite");
+    expect(elite.getAttribute("href")).toBe("https://app.eafc.live/#/season-pass");
   });
 
   it("calls the paid plan Elite and says Free is permanent rather than a trial", () => {

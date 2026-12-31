@@ -379,6 +379,12 @@ async def run_on_boot(core_dsn: str, player_dsn: str, watchlist_dsn: str | None 
             log.warning("recovered %d funnel migration(s) after normal boot pass", recovered)
     except Exception as e:
         log.error("BOOT FUNNEL MIGRATION RECOVERY FAILED: %s - app continuing", e)
+    # Guest checkout cannot take payment before the durable claim table exists.
+    # Run its independent, idempotent migration even if an older core one failed.
+    try:
+        await run_selected(core_dsn, target="core", filenames=["105_fc27_guest_purchases.sql"])
+    except Exception as e:
+        log.error("BOOT GUEST PASS MIGRATION RECOVERY FAILED: %s - guest checkout will remain unavailable", e)
     try:
         await run(player_dsn, target="player")
     except Exception as e:

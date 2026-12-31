@@ -22,6 +22,8 @@ import SquadBuilder from "./pages/SquadBuilder";
 
 // Lazy pages
 const Signup         = lazy(() => import("./pages/Signup"));
+const SeasonPassCheckout = lazy(() => import("./pages/SeasonPass").then(m => ({ default: m.SeasonPassCheckout })));
+const SeasonPassClaim = lazy(() => import("./pages/SeasonPass").then(m => ({ default: m.SeasonPassClaim })));
 const Privacy        = lazy(() => import("./pages/Privacy"));
 const Terms          = lazy(() => import("./pages/Terms"));
 const AddTrade      = lazy(() => import("./pages/AddTrade"));
@@ -116,6 +118,8 @@ function App() {
                   {/* Public routes */}
                   <Route path="/login" element={<Login />} />
                   <Route path="/signup" element={<Signup />} />
+                  <Route path="/season-pass" element={<SeasonPassCheckout />} />
+                  <Route path="/season-pass/claim" element={<SeasonPassClaim />} />
                   {/* Also reachable directly on app.eafc.live (not just
                       eafc.live/PublicSite) so Billing's links don't need
                       a cross-domain hop for something this simple. */}
