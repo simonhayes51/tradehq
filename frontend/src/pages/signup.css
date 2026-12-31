@@ -72,3 +72,14 @@
 @media (max-width: 420px) {
   .signup-card h1 { font-size: 26px; }
 }
+
+.season-pass-text-button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #39ff8a;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  text-decoration: underline;
+}

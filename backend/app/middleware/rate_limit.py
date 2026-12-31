@@ -20,6 +20,8 @@ from starlette.responses import JSONResponse
 RATE_LIMIT_RULES: Tuple[Tuple[str, int, int], ...] = (
     ("/api/auth/email/login", 10, 300),
     ("/api/auth/email/register", 5, 300),
+    ("/api/billing/fc27-pass/guest-checkout", 60, 60),
+    ("/api/billing/fc27-pass/guest-claim", 120, 60),
     ("/api/players/search", 60, 60),
     ("/api/players/autocomplete", 120, 60),
     # Mints a credential. The token can only ever be issued for the

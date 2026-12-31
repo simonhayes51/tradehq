@@ -28,7 +28,7 @@ import "./styles/public-site.css";
 
 const APP_SIGNUP = `${APP_ORIGIN}/#/signup`;
 const APP_LOGIN = `${APP_ORIGIN}/#/login`;
-const APP_SIGNUP_FOR_ELITE = `${APP_SIGNUP}?from=${encodeURIComponent("/billing?unlock=elite")}`;
+const APP_SEASON_PASS = `${APP_ORIGIN}/#/season-pass`;
 
 const personalFeatures = [
   "Live trades with clear buy prices",
@@ -379,7 +379,7 @@ function Pricing() {
               description="Full Elite access through 31 August 2027. No subscription or renewal."
               features={["Full live trade feed", ...personalFeatures.slice(1)]}
               action="Get FC27 Season Pass"
-              href={APP_SIGNUP_FOR_ELITE}
+              href={APP_SEASON_PASS}
               featured
             />
           </div>

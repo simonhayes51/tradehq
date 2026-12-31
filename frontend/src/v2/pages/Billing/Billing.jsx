@@ -318,7 +318,8 @@ export default function Billing() {
         return;
       }
       const data = await res.json();
-      if (data.checkoutUrl) window.location.href = data.checkoutUrl;
+      if (data.claimRequired) window.location.hash = "#/season-pass/claim";
+      else if (data.checkoutUrl) window.location.href = data.checkoutUrl;
       else setError("Checkout didn't open. Nothing has been charged — please try again.");
     } catch {
       setError(await billingError(null));
@@ -396,10 +397,11 @@ export default function Billing() {
           <header className="billing-v2-head">
             {unlockContext ? <span className="billing-v2-context">{contextSentence}</span> : null}
             <h1>Sign in to manage billing</h1>
-            <p>Create a free account or sign in to get the FC27 Season Pass — one payment, no renewal.</p>
+            <p>Get the FC27 Season Pass — one payment, no renewal. Link Discord after checkout.</p>
           </header>
           <div className="billing-v2-actions" style={{ justifyContent: "center" }}>
-            <Link to={`/signup?from=${encodeURIComponent(returnTo)}`} className="billing-v2-btn primary">Create free account</Link>
+            <Link to="/season-pass" className="billing-v2-btn primary">Get FC27 Season Pass</Link>
+            <Link to="/season-pass/claim" className="billing-v2-btn secondary">Already paid? Activate pass</Link>
             <Link to={`/login?from=${encodeURIComponent(returnTo)}`} className="billing-v2-btn secondary">Log in</Link>
           </div>
         </div>

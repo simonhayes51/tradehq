@@ -69,7 +69,7 @@ from app.services.discord_integration import (
     entitlement_is_active,
 )
 from app.services.discord_trading_feed import run_all_server_feeds, seed_official_server
-from app.services import discord_feed_billing
+from app.services import discord_feed_billing, fc27_guest_pass
 from app.services.discord_command_sync import sync_commands_on_boot
 from app.routers.market import router as market_router
 from app.routers.ai_engine import router as ai_router
@@ -1015,7 +1015,7 @@ class OriginGuardMiddleware(BaseHTTPMiddleware):
             and request.method in {"POST", "PUT", "PATCH", "DELETE"}
             and request.url.path.startswith("/api/")
             and not request.url.path.startswith(CSRF_EXEMPT_PATHS)
-            and "session" in request.cookies
+            and ("session" in request.cookies or request.url.path.startswith("/api/billing/fc27-pass/guest-"))
         ):
             origin = request.headers.get("origin")
             if origin and not _is_allowed_origin(origin):
@@ -1516,6 +1516,7 @@ async def _establish_dashboard_session(
     except Exception as exc:
         logging.warning("User upsert failed; proceeding with session-only login: %s", exc)
 
+    request.session.pop("fc27_verified_receipt", None)
     request.session["user_id"] = app_user_id
     request.session["discord_id"] = discord_id
     request.session["username"] = username
@@ -1560,12 +1561,18 @@ async def login(request: Request, return_to: Optional[str] = None):
         return RedirectResponse(f"{FRONTEND_URL}/#{return_to}")
 
     state = secrets.token_urlsafe(24)
-    OAUTH_STATE[state] = {"flow": "dashboard", "ts": time.time(), "return_to": return_to}
+    claim_flow = return_to.split("?", 1)[0] == fc27_guest_pass.CLAIM_ROUTE
+    recovery = claim_flow and return_to == fc27_guest_pass.CLAIM_ROUTE + "?recover=1"
+    OAUTH_STATE[state] = {"flow": "dashboard", "ts": time.time(), "return_to": return_to,
+                          "fc27_claim": claim_flow, "fc27_recover": recovery}
+    if claim_flow:
+        request.session["fc27_claim_oauth_state"] = state
+        request.session["fc27_claim_oauth_recover"] = recovery
     params = {
         "client_id": DISCORD_CLIENT_ID,
         "redirect_uri": DISCORD_REDIRECT_URI,
         "response_type": "code",
-        "scope": "identify",
+        "scope": "identify email" if recovery else "identify",
         "state": state,
         "prompt": "consent",
     }
@@ -1614,6 +1621,10 @@ def _oauth_failure_redirect(code: str, *, return_to: Optional[str] = None) -> Re
     """
     safe = code if code in _OAUTH_ERROR_CODES else "server_error"
     params = {"error": safe}
+    if return_to and return_to.split("?", 1)[0] == fc27_guest_pass.CLAIM_ROUTE:
+        if return_to.endswith("?recover=1"):
+            params["recover"] = "1"
+        return RedirectResponse(f"{FRONTEND_URL}/#{fc27_guest_pass.CLAIM_ROUTE}?{urlencode(params)}")
     if return_to and return_to != "/":
         params["from"] = return_to
     return RedirectResponse(f"{FRONTEND_URL}/#/signup?{urlencode(params)}")
@@ -1638,6 +1649,17 @@ async def callback(request: Request):
     state_meta = OAUTH_STATE.get(state) if state else None
     is_browser_flow = state_meta is None or state_meta.get("flow") == "dashboard"
     return_to = (state_meta or {}).get("return_to")
+    if (state_meta or {}).get("fc27_claim"):
+        expected = request.session.get("fc27_claim_oauth_state")
+        if not expected or not state or not secrets.compare_digest(expected, state):
+            return _oauth_failure_redirect("expired_state", return_to=return_to)
+        request.session.pop("fc27_claim_oauth_state", None)
+        request.session.pop("fc27_claim_oauth_recover", None)
+    elif state_meta is None and request.session.get("fc27_claim_oauth_state"):
+        # The paid purchase remains in the ledger if a login expires.
+        recover = request.session.pop("fc27_claim_oauth_recover", False)
+        request.session.pop("fc27_claim_oauth_state", None)
+        return _oauth_failure_redirect("expired_state", return_to=fc27_guest_pass.CLAIM_ROUTE + ("?recover=1" if recover else ""))
 
     if err:
         logging.info("Discord OAuth returned an error: %s (%s)", err, (err_desc or "")[:200])
@@ -1690,7 +1712,7 @@ async def callback(request: Request):
 
         user_data = await get_discord_user_info(access_token)
         if not user_data or "id" not in user_data:
-            logging.error("Failed to fetch user data: %s", user_data)
+            logging.error("Discord user lookup failed or returned no ID")
             if is_browser_flow:
                 return _oauth_failure_redirect("exchange_failed", return_to=return_to)
             raise HTTPException(400, detail="Failed to fetch user data")
@@ -1724,6 +1746,24 @@ async def callback(request: Request):
         global_name = user_data.get('global_name') or user_data.get('username') or "User"
 
         await _establish_dashboard_session(request, discord_id, username, avatar_url, global_name)
+
+        if state_meta.get("fc27_claim"):
+            if state_meta.get("fc27_recover"):
+                digest = fc27_guest_pass.verified_discord_digest(user_data, SECRET_KEY)
+                if digest:
+                    request.session["fc27_verified_receipt"] = {
+                        "user_id": request.session["user_id"], "digest": digest,
+                    }
+            # This state was bound to this browser when the buyer explicitly
+            # clicked Link Discord / Recover. A paid claim can now be consumed.
+            # If Stripe is still confirming or the DB is temporarily down,
+            # the claim page can finish later without another payment.
+            try:
+                async with request.app.state.pool.acquire() as conn:
+                    await _claim_guest_for_user(request, conn, request.session["user_id"])
+            except Exception:
+                logger.exception("Could not activate guest FC27 purchase after Discord login")
+            return RedirectResponse(f"{FRONTEND_URL}/#{fc27_guest_pass.CLAIM_ROUTE}")
 
         return RedirectResponse(f"{FRONTEND_URL}/#{_safe_return_to(state_meta.get('return_to'))}")
 
@@ -4286,13 +4326,160 @@ async def fc27_pass_offer():
             "currency": "gbp", "expires_at": "2027-08-31"}
 
 
+FC27_GUEST_COOKIE = "__Host-fc27_guest_claim" if IS_PROD else fc27_guest_pass.COOKIE_NAME
+
+
+def _fc27_guest_token(request: Request | None):
+    return request.cookies.get(FC27_GUEST_COOKIE) if request is not None else None
+
+
+def _fc27_verified_receipt(request: Request, user_id: str | None):
+    proof = request.session.get("fc27_verified_receipt") or {}
+    if user_id and proof.get("user_id") == user_id and request.session.get("discord_id"):
+        return proof.get("digest")
+    return None
+
+
+async def _claim_guest_for_user(request: Request, conn, user_id: str):
+    if not request.session.get("discord_id"):
+        raise HTTPException(status_code=403, detail="Link a Discord account to activate Elite")
+    if datetime.now(timezone.utc) >= FC27_PASS_END:
+        raise HTTPException(status_code=410, detail="This FC27 Season Pass has ended. Contact support with your receipt.")
+    state = await fc27_guest_pass.claim_paid_purchase(
+        conn, user_id, _fc27_guest_token(request), _fc27_verified_receipt(request, user_id), FC27_PASS_END,
+    )
+    if state == "claimed":
+        invalidate_entitlements_cache(user_id)
+        try:
+            await enqueue_role_sync(conn, user_id)
+        except Exception:
+            # Entitlement is already committed; the normal reconciliation
+            # worker can repair the Discord role independently.
+            logger.exception("Could not queue FC27 guest pass Discord role sync")
+    return state
+
+
+@app.get("/api/billing/fc27-pass/guest-status")
+async def fc27_guest_status(request: Request, response: Response, conn=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    user_id = request.session.get("user_id")
+    row = await fc27_guest_pass.find_claim(
+        conn, _fc27_guest_token(request), _fc27_verified_receipt(request, user_id), user_id,
+    )
+    return {"state": fc27_guest_pass.claim_state(row, user_id)}
+
+
+@app.post("/api/billing/fc27-pass/guest-claim")
+async def fc27_guest_claim(request: Request, response: Response, user_id: str = Depends(get_current_user), conn=Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    state = await _claim_guest_for_user(request, conn, user_id)
+    return {"state": state}
+
+
+@app.post("/api/billing/fc27-pass/guest-checkout")
+async def fc27_guest_checkout(request: Request, response: Response, conn=Depends(get_db)):
+    """Open hosted Stripe Checkout without requiring a new buyer to register.
+
+    An existing browser purchase is resumed instead of charging again.
+    The signed-in path uses the existing account-bound Checkout and guards.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    token = _fc27_guest_token(request)
+    price_id = _fc27_price_id()
+    user_id = request.session.get("user_id")
+    try:
+        async with conn.transaction():
+            row = await fc27_guest_pass.find_claim(conn, token, lock=True)
+            state = fc27_guest_pass.claim_state(row, user_id)
+            if state == "paid" or state == "claimed" or (state == "linked" and not user_id):
+                return {"claimRequired": True, "state": state}
+            if state == "pending" and row["stripe_session_id"]:
+                session = await asyncio.to_thread(
+                    _fc27_stripe_client().checkout.sessions.retrieve, row["stripe_session_id"],
+                )
+                data = session.to_dict()
+                if data.get("status") == "complete" or data.get("payment_status") == "paid":
+                    # The webhook, not this browser request, marks it paid.
+                    return {"claimRequired": True, "state": "pending"}
+                if data.get("status") == "open" and data.get("url") and datetime.now(timezone.utc) < FC27_PASS_END:
+                    if user_id and await resolve_user_tier(conn, user_id) == "elite":
+                        raise HTTPException(status_code=409, detail="Your account already has Elite. No additional payment is needed.")
+                    return {"checkoutUrl": data["url"]}
+                if data.get("status") != "expired":
+                    raise HTTPException(status_code=503, detail="Your existing checkout is being confirmed. Please check your purchase instead of paying again.")
+                row = None  # Expired sessions cannot be paid; a new purchase is safe.
+
+            if user_id:
+                # No guest purchase needs completing. Release the DB transaction
+                # before reusing the normal signed-in purchase flow below.
+                signed_in = True
+            else:
+                signed_in = False
+                if datetime.now(timezone.utc) >= FC27_PASS_END:
+                    raise HTTPException(status_code=410, detail="FC27 Season Pass has ended")
+                if not price_id or not await _verify_fc27_price(price_id):
+                    raise HTTPException(status_code=503, detail="FC27 Season Pass pricing is unavailable")
+                # Only reuse a row with no session if it is the same price.
+                if not row or state != "pending" or row["price_id"] != price_id:
+                    token = fc27_guest_pass.new_claim_token()
+                    purchase_id = secrets.token_hex(24)
+                    await conn.execute(
+                        "INSERT INTO fc27_guest_purchases (purchase_id, claim_digest, price_id) VALUES ($1,$2,$3)",
+                        purchase_id, fc27_guest_pass.claim_digest(token), price_id,
+                    )
+                else:
+                    purchase_id = row["purchase_id"]
+
+                metadata = {"kind": fc27_guest_pass.GUEST_KIND, "purchase_id": purchase_id, "pass_version": str(FC27_PASS_AMOUNT)}
+                session = await asyncio.to_thread(
+                    _fc27_stripe_client().checkout.sessions.create,
+                    {
+                        "mode": "payment",
+                        "line_items": [{"price": price_id, "quantity": 1}],
+                        "client_reference_id": purchase_id,
+                        "metadata": metadata,
+                        "payment_intent_data": {"metadata": metadata},
+                        "custom_text": {"submit": {"message": "After payment, link your Discord account to activate Elite. Use the same email as your Discord account for easier recovery. Already Elite? Return and sign in instead."}},
+                        "success_url": f"{FRONTEND_URL}/#{fc27_guest_pass.CLAIM_ROUTE}?payment=success",
+                        "cancel_url": f"{FRONTEND_URL}/#/season-pass?cancelled=1",
+                    },
+                    {"idempotency_key": f"fc27-guest-{purchase_id}"},
+                )
+                if not session.url or not session.id:
+                    raise ValueError("Stripe did not return a Checkout URL")
+                updated = await conn.execute(
+                    "UPDATE fc27_guest_purchases SET stripe_session_id=$2 WHERE purchase_id=$1 AND stripe_session_id IS NULL",
+                    purchase_id, session.id,
+                )
+                if updated != "UPDATE 1":
+                    raise ValueError("Guest checkout could not be recorded")
+        if signed_in:
+            return await fc27_pass_checkout(user_id, conn)
+        response.set_cookie(
+            FC27_GUEST_COOKIE, token, max_age=fc27_guest_pass.COOKIE_MAX_AGE,
+            httponly=True, secure=IS_PROD, samesite="lax", path="/",
+        )
+        return {"checkoutUrl": session.url}
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("FC27 guest checkout could not be opened")
+        raise HTTPException(status_code=503, detail="Checkout is temporarily unavailable. Please try again.")
+
+
 @app.post("/api/billing/fc27-pass/checkout")
-async def fc27_pass_checkout(user_id: str = Depends(get_current_user), conn=Depends(get_db)):
+async def fc27_pass_checkout(user_id: str = Depends(get_current_user), conn=Depends(get_db), request: Request = None):
     price_id = _fc27_price_id()
     if datetime.now(timezone.utc) >= FC27_PASS_END:
         raise HTTPException(status_code=410, detail="FC27 Season Pass has ended")
     if not price_id:
         raise HTTPException(status_code=503, detail="FC27 Season Pass is not available yet")
+    # A browser with a guest purchase must finish linking it before paying
+    # from the signed-in Billing page.
+    if _fc27_guest_token(request):
+        row = await fc27_guest_pass.find_claim(conn, _fc27_guest_token(request))
+        if fc27_guest_pass.claim_state(row, user_id) in ("paid", "pending"):
+            return {"claimRequired": True}
     # Don't take another payment from an existing paid or manually granted
     # account, or a customer whose legacy subscription is still renewing.
     if await resolve_user_tier(conn, user_id) == "elite":
@@ -4442,13 +4629,20 @@ async def stripe_webhook(request: Request, conn=Depends(get_db)):
             elif event['type'] == 'customer.subscription.deleted':
                 await discord_feed_billing.handle_discord_feed_subscription_deleted(event_object, conn)
         elif event['type'] in ('checkout.session.completed', 'checkout.session.async_payment_succeeded'):
-            if (event_object.get("metadata") or {}).get("kind") == "fc27_season_pass":
+            kind = (event_object.get("metadata") or {}).get("kind")
+            if kind == fc27_guest_pass.GUEST_KIND:
+                if event_object.get("payment_status") == "paid":
+                    await fc27_guest_pass.record_paid(conn, event_object, SECRET_KEY, FC27_PASS_AMOUNT)
+            elif kind == "fc27_season_pass":
                 # Delayed methods may emit completed while still unpaid.
                 # Only the later successful event can grant the pass.
                 if event_object.get("payment_status") == "paid":
                     await handle_fc27_pass_checkout_completed(event_object, conn)
             elif event['type'] == 'checkout.session.completed':
                 await handle_checkout_completed(event_object, conn)
+        elif event['type'] == 'checkout.session.async_payment_failed':
+            if (event_object.get("metadata") or {}).get("kind") == fc27_guest_pass.GUEST_KIND:
+                await fc27_guest_pass.record_failed(conn, event_object, FC27_PASS_AMOUNT)
         elif event['type'] == 'customer.subscription.created':
             await handle_subscription_created(event_object, conn)
         elif event['type'] == 'customer.subscription.updated':

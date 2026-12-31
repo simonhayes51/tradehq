@@ -46,9 +46,8 @@ export default function UpgradePrompt({
     trackOnce(EVENTS.UPGRADE_PROMPT_VIEWED, { feature }, feature);
   }, [feature]);
 
-  // A signed-out visitor is not an upgrade candidate yet - asking them to
-  // pay before they have an account inverts the funnel. Send them to the
-  // free account first.
+  // Free signup remains available. A visitor who wants Elite can now pay
+  // first and link Discord afterwards, without a detour through signup.
   const cta = isAuthenticated
     ? { to: `/billing?unlock=${encodeURIComponent(feature)}`, label: `Upgrade to ${PAID_PLAN_NAME}` }
     : { to: `/signup?from=${encodeURIComponent(window.location.hash.slice(1) || "/")}`, label: "Create free account" };
@@ -78,7 +77,10 @@ export default function UpgradePrompt({
           <span className="upgrade-prompt-price">{price} one-off · through 31 August 2027</span>
         ) : null}
         {!isAuthenticated ? (
-          <span className="upgrade-prompt-price">Free account, no card needed</span>
+          <>
+            <span className="upgrade-prompt-price">Free account, no card needed</span>
+            {price && <Link className="upgrade-prompt-cta" to="/season-pass">Get FC27 Season Pass — {price} <ArrowRight size={15} /></Link>}
+          </>
         ) : null}
       </div>
     </section>
